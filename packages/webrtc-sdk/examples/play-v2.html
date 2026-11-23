@@ -103,12 +103,6 @@
 							<div id="packet_lost_container">
 								PacketsLost: <span id="packet_lost_text"></span>
 							</div>
-							<div id="jitter_container">
-								Jitter Average Delay(Secs): <span id="jitter_text"></span>
-							</div>
-							<div id="audio_level_container">
-								Audio Level: <span id="audio_level"></span>
-							</div>
 
 						</small>
 					</div>
@@ -235,8 +229,6 @@
 
 	  const adaptor = new WebRTCClient({
         websocketURL,
-        remoteVideo: remote,
-        isPlayMode: true,
       });
 
 		// FPS Chart variables
@@ -337,9 +329,10 @@
 				updateChart = false;
 			}
 
-			var state = adaptor.signallingState(currentId);
+			var pc = session ? session.peerConnection : null;
+			var state = pc ? pc.signalingState : null;
 			if (state != null && state != "closed") {
-				var iceState = adaptor.iceConnectionState(currentId);
+				var iceState = pc.iceConnectionState;
 				if (iceState != null && iceState != "failed" && iceState != "disconnected") {
 					remote.requestVideoFrameCallback(calculateFPS);
 				}
@@ -358,9 +351,10 @@
 
 		function sendData() {
 			try {
-				var iceState = adaptor.iceConnectionState(currentId);
+				var pc = session ? session.peerConnection : null;
+				var iceState = pc ? pc.iceConnectionState : null;
 				if (iceState != null && iceState != "failed" && iceState != "disconnected") {
-					adaptor.sendData(currentId, $("#dcText").val());
+					session.sendData($("#dcText").val());
 					$("#all-messages").append("Sent: " + $("#dcText").val() + "<br>");
 					$("#dcText").val("");
 				}
@@ -400,9 +394,10 @@
 
 		function sendBinaryData(data) {
 			try {
-				var iceState = adaptor.iceConnectionState(currentId);
+				var pc = session ? session.peerConnection : null;
+				var iceState = pc ? pc.iceConnectionState : null;
 				if (iceState != null && iceState != "failed" && iceState != "disconnected") {
-					adaptor.sendData(currentId, data);
+					session.sendData(data);
 				} else {
 					$.notify("WebRTC connection is not active. Please click start first", {
 						autoHideDelay:5000,
@@ -442,79 +437,190 @@
 			stopBtn.disabled = true;
 		});
 
-		adaptor.on('play_started', (o) => {
-			log('play started ' + o.streamId);
-			startBtn.disabled = true;
-			stopBtn.disabled = false;
-			adaptor.getStreamInfo(currentId).catch((e) => log('getStreamInfo failed: ' + e.code));
-			adaptor.enableStats(currentId, 1000);
-			frameTimestamps = [];
-			lastFrameDecodedCount = 0;
-			lastFrameReceivedCount = 0;
-			lastStatsReceiveTime = 0;
-			fpsChart.data.labels = [];
-			fpsChart.data.datasets.forEach((dataset) => {
-				dataset.data = [];
-			});
-			fpsChart.update();
+		// events of one stream, on its session: a new play gets fresh listeners
+		function listenTo(s) {
+  		s.on('play_started', (o) => {
+  			log('play started ' + o.streamId);
+  			startBtn.disabled = true;
+  			stopBtn.disabled = false;
+  			adaptor.getStreamInfo(currentId).catch((e) => log('getStreamInfo failed: ' + e.code));
+  			frameTimestamps = [];
+  			lastFrameDecodedCount = 0;
+  			lastFrameReceivedCount = 0;
+  			lastStatsReceiveTime = 0;
+  			fpsChart.data.labels = [];
+  			fpsChart.data.datasets.forEach((dataset) => {
+  				dataset.data = [];
+  			});
+  			fpsChart.update();
 
-			receivedFpsChart.data.labels = [];
-			receivedFpsChart.data.datasets.forEach((dataset) => {
-				dataset.data = [];
-			});
-			receivedFpsChart.update();
+  			receivedFpsChart.data.labels = [];
+  			receivedFpsChart.data.datasets.forEach((dataset) => {
+  				dataset.data = [];
+  			});
+  			receivedFpsChart.update();
 
-			decodedFpsChart.data.labels = [];
-			decodedFpsChart.data.datasets.forEach((dataset) => {
-				dataset.data = [];
-			});
-			decodedFpsChart.update();
+  			decodedFpsChart.data.labels = [];
+  			decodedFpsChart.data.datasets.forEach((dataset) => {
+  				dataset.data = [];
+  			});
+  			decodedFpsChart.update();
 
-			remote.requestVideoFrameCallback(calculateFPS);
-		});
+  			remote.requestVideoFrameCallback(calculateFPS);
+  		});
 
-		adaptor.on('play_finished', (o) => {
-			log('play finished ' + o.streamId);
-			startBtn.disabled = false;
-			stopBtn.disabled = true;
-			$("#stats_panel").hide();
-			document.getElementById("dropdownMenu").innerHTML = '<a class="dropdown-item active" href="#">Automatic</a>';
-		});
+  		s.on('play_finished', (o) => {
+  			log('play finished ' + o.streamId);
+  			startBtn.disabled = false;
+  			stopBtn.disabled = true;
+  			$("#stats_panel").hide();
+  			document.getElementById("dropdownMenu").innerHTML = '<a class="dropdown-item active" href="#">Automatic</a>';
+  		});
 
-      adaptor.on('newTrackAvailable', ({ streamId }) => log('new track for ' + streamId));
-      adaptor.on('ice_connection_state_changed', ({ state }) => log('ice: ' + state));
-      adaptor.on('reconnected', ({ streamId }) => log('reconnected ' + streamId));
+        s.on('newTrackAvailable', ({ streamId }) => log('new track for ' + streamId));
+        s.on('ice_connection_state_changed', ({ state }) => log('ice: ' + state));
+        s.on('reconnected', ({ streamId }) => log('reconnected ' + streamId));
+  	  s.on('data_channel_opened', () => { log('data channel opened'); sendTextBtn.disabled = false; sendFileBtn.disabled = false; });
+  	  s.on('data_channel_closed', () => { log('data channel closed'); sendTextBtn.disabled = true; sendFileBtn.disabled = true; });
+
+        s.on('data_received', ({ data }) => {
+  			if (typeof data === 'string') {
+  				var notificationEvent;
+  				try {
+  					notificationEvent = JSON.parse(data);
+  					if(notificationEvent != null && typeof(notificationEvent) == "object") {
+  						var eventType = notificationEvent.eventType;
+  						if (eventType == "UPDATE_AUDIO_LEVEL") {
+  							console.debug("Update audio level from server(max:0, min:127): " + notificationEvent.audioLevel);
+  						}
+  						else {
+  							$("#all-messages").append("Received: " + data + "<br>");
+  						}
+  					}
+  					else {
+  						$("#all-messages").append("Received: " + data + "<br>");
+  					}
+  				}
+  				catch (exception) {
+  					$("#all-messages").append("Received: " + data + "<br>");
+  				}
+  			}
+  			else {
+  				handleImageData(data);
+  			}
+  		});
+
+        s.on('updated_stats', (ps) => {
+  			const now = performance.now();
+
+  			$("#average_bit_rate").text(ps.averageIncomingBitrate);
+  			if (ps.averageIncomingBitrate > 0) {
+  				$("#average_bit_rate_container").show();
+  			}
+  			else {
+  				$("#average_bit_rate_container").hide();
+  			}
+
+  			$("#latest_bit_rate").text(ps.currentIncomingBitrate);
+  			if (ps.currentIncomingBitrate > 0) {
+  				$("#latest_bit_rate_container").show();
+  			}
+  			else {
+  				$("#latest_bit_rate_container").hide();
+  			}
+
+  			var packetLost = parseInt(ps.videoPacketsLost) + parseInt(ps.audioPacketsLost);
+  			$("#packet_lost_text").text(packetLost);
+  			if (packetLost > -1) {
+  				$("#packet_lost_container").show();
+  			}
+  			else {
+  				$("#packet_lost_container").hide();
+  			}
+
+  			$("#frame_width").text(ps.frameWidth);
+  			$("#frame_height").text(ps.frameHeight);
+  			if (ps.frameWidth > 0 && ps.frameHeight > 0) {
+  				$("#incoming_resolution_container").show();
+  			}
+  			else {
+  				$("#incoming_resolution_container").hide();
+  			}
+
+  			$("#frame_received").text(ps.framesReceived);
+  			$("#frame_received_container").hide();
+  			if (ps.framesReceived > -1) {
+  				if (lastFrameReceivedCount == 0) {
+  					lastFrameReceivedCount = ps.framesReceived;
+  				}
+  				else if (lastStatsReceiveTime > 0) {
+  					var timeDiff = now - lastStatsReceiveTime;
+  					if (timeDiff > 0) {
+  						var fps = (ps.framesReceived - lastFrameReceivedCount) / timeDiff * 1000;
+  						$("#frame_received").text(fps.toPrecision(3));
+  						$("#frame_received_container").show();
+
+  						if (receivedFpsChart.data.datasets[0].data.length > maxCapacity) {
+  							receivedFpsChart.data.datasets[0].data.shift();
+  							receivedFpsChart.data.labels.shift();
+  						}
+  						receivedFpsChart.data.labels.push('');
+  						receivedFpsChart.data.datasets[0].data.push(fps);
+  						receivedFpsChart.update();
+  					}
+  					lastFrameReceivedCount = ps.framesReceived;
+  				}
+  			}
+
+  			$("#frame_decoded").text(ps.framesDecoded);
+  			$("#frame_decoded_container").hide();
+  			if (ps.framesDecoded > -1) {
+  				if (lastFrameDecodedCount == 0) {
+  					lastFrameDecodedCount = ps.framesDecoded;
+  				}
+  				else if (lastStatsReceiveTime > 0) {
+  					var timeDiff = now - lastStatsReceiveTime;
+  					if (timeDiff > 0) {
+  						var fps = (ps.framesDecoded - lastFrameDecodedCount) / timeDiff * 1000;
+  						$("#frame_decoded").text(fps.toPrecision(3));
+  						$("#frame_decoded_container").show();
+
+  						if (decodedFpsChart.data.datasets[0].data.length > maxCapacity) {
+  							decodedFpsChart.data.datasets[0].data.shift();
+  							decodedFpsChart.data.labels.shift();
+  						}
+  						decodedFpsChart.data.labels.push('');
+  						decodedFpsChart.data.datasets[0].data.push(fps);
+  						decodedFpsChart.update();
+  					}
+  					lastFrameDecodedCount = ps.framesDecoded;
+  				}
+  			}
+
+  			$("#frame_dropped").text(ps.framesDropped);
+  			if (ps.framesDropped > -1) {
+  				$("#frame_dropped_container").show();
+  			}
+  			else {
+  				$("#frame_dropped_container").hide();
+  			}
+
+  			$("#stats_panel").show();
+  			lastStatsReceiveTime = now;
+
+  			console.debug("Average incoming kbits/sec: " + ps.averageIncomingBitrate
+  				+ " Current incoming kbits/sec: " + ps.currentIncomingBitrate
+  				+ " video packetLost: " + ps.videoPacketsLost
+  				+ " audio packetLost: " + ps.audioPacketsLost
+  				+ " frame width: " + ps.frameWidth
+  				+ " frame height: " + ps.frameHeight
+  				+ " frame received: " + ps.framesReceived
+  				+ " frame decoded: " + ps.framesDecoded
+  				+ " frame dropped: " + ps.framesDropped);
+  		});
+		}
+
       adaptor.on('error', (e) => log('error: ' + e.error));
-	  adaptor.on('data_channel_opened', () => { log('data channel opened'); sendTextBtn.disabled = false; sendFileBtn.disabled = false; });
-	  adaptor.on('data_channel_closed', () => { log('data channel closed'); sendTextBtn.disabled = true; sendFileBtn.disabled = true; });
-
-      adaptor.on('data_received', ({ data }) => {
-			if (typeof data === 'string') {
-				var notificationEvent;
-				try {
-					notificationEvent = JSON.parse(data);
-					if(notificationEvent != null && typeof(notificationEvent) == "object") {
-						var eventType = notificationEvent.eventType;
-						if (eventType == "UPDATE_AUDIO_LEVEL") {
-							console.debug("Update audio level from server(max:0, min:127): " + notificationEvent.audioLevel);
-						}
-						else {
-							$("#all-messages").append("Received: " + data + "<br>");
-						}
-					}
-					else {
-						$("#all-messages").append("Received: " + data + "<br>");
-					}
-				}
-				catch (exception) {
-					$("#all-messages").append("Received: " + data + "<br>");
-				}
-			}
-			else {
-				handleImageData(data);
-			}
-		});
-
 		adaptor.on('stream_information', (obj) => {
 			var streamResolutions = new Array();
 			obj.streamInfo.forEach(function(entry) {
@@ -534,140 +640,10 @@
 					dropdownSelectedItem = "0p";
 				}
 				dropdownSelectedItem = dropdownSelectedItem.replace('p', '');
-				adaptor.forceStreamQuality(currentId, Number(dropdownSelectedItem));
+				session.forceStreamQuality(Number(dropdownSelectedItem));
 				$('a.dropdown-item.active').removeClass("active");
 				$(this).addClass("active");
 			});
-		});
-
-      adaptor.on('updated_stats', (ps) => {
-			const now = performance.now();
-
-			$("#average_bit_rate").text(ps.averageIncomingBitrate);
-			if (ps.averageIncomingBitrate > 0) {
-				$("#average_bit_rate_container").show();
-			}
-			else {
-				$("#average_bit_rate_container").hide();
-			}
-
-			$("#latest_bit_rate").text(ps.currentIncomingBitrate);
-			if (ps.currentIncomingBitrate > 0) {
-				$("#latest_bit_rate_container").show();
-			}
-			else {
-				$("#latest_bit_rate_container").hide();
-			}
-
-			var packetLost = parseInt(ps.videoPacketsLost) + parseInt(ps.audioPacketsLost);
-			$("#packet_lost_text").text(packetLost);
-			if (packetLost > -1) {
-				$("#packet_lost_container").show();
-			}
-			else {
-				$("#packet_lost_container").hide();
-			}
-
-			var jitterAverageDelay = ((parseFloat(ps.videoJitterAverageDelay) + parseFloat(ps.audioJitterAverageDelay)) / 2).toPrecision(3);
-			$("#jitter_text").text(jitterAverageDelay);
-			if (jitterAverageDelay > 0) {
-				$("#jitter_container").show();
-			}
-			else {
-				$("#jitter_container").hide();
-			}
-
-			// PeerStats has no audioLevel; the row stays hidden
-			$("#audio_level").text(ps.audioLevel?.toPrecision(3));
-			if (ps.audioLevel > -1) {
-				$("#audio_level_container").show();
-			}
-			else {
-				$("#audio_level_container").hide();
-			}
-
-			$("#frame_width").text(ps.frameWidth);
-			$("#frame_height").text(ps.frameHeight);
-			if (ps.frameWidth > 0 && ps.frameHeight > 0) {
-				$("#incoming_resolution_container").show();
-			}
-			else {
-				$("#incoming_resolution_container").hide();
-			}
-
-			$("#frame_received").text(ps.framesReceived);
-			$("#frame_received_container").hide();
-			if (ps.framesReceived > -1) {
-				if (lastFrameReceivedCount == 0) {
-					lastFrameReceivedCount = ps.framesReceived;
-				}
-				else if (lastStatsReceiveTime > 0) {
-					var timeDiff = now - lastStatsReceiveTime;
-					if (timeDiff > 0) {
-						var fps = (ps.framesReceived - lastFrameReceivedCount) / timeDiff * 1000;
-						$("#frame_received").text(fps.toPrecision(3));
-						$("#frame_received_container").show();
-
-						if (receivedFpsChart.data.datasets[0].data.length > maxCapacity) {
-							receivedFpsChart.data.datasets[0].data.shift();
-							receivedFpsChart.data.labels.shift();
-						}
-						receivedFpsChart.data.labels.push('');
-						receivedFpsChart.data.datasets[0].data.push(fps);
-						receivedFpsChart.update();
-					}
-					lastFrameReceivedCount = ps.framesReceived;
-				}
-			}
-
-			$("#frame_decoded").text(ps.framesDecoded);
-			$("#frame_decoded_container").hide();
-			if (ps.framesDecoded > -1) {
-				if (lastFrameDecodedCount == 0) {
-					lastFrameDecodedCount = ps.framesDecoded;
-				}
-				else if (lastStatsReceiveTime > 0) {
-					var timeDiff = now - lastStatsReceiveTime;
-					if (timeDiff > 0) {
-						var fps = (ps.framesDecoded - lastFrameDecodedCount) / timeDiff * 1000;
-						$("#frame_decoded").text(fps.toPrecision(3));
-						$("#frame_decoded_container").show();
-
-						if (decodedFpsChart.data.datasets[0].data.length > maxCapacity) {
-							decodedFpsChart.data.datasets[0].data.shift();
-							decodedFpsChart.data.labels.shift();
-						}
-						decodedFpsChart.data.labels.push('');
-						decodedFpsChart.data.datasets[0].data.push(fps);
-						decodedFpsChart.update();
-					}
-					lastFrameDecodedCount = ps.framesDecoded;
-				}
-			}
-
-			$("#frame_dropped").text(ps.framesDropped);
-			if (ps.framesDropped > -1) {
-				$("#frame_dropped_container").show();
-			}
-			else {
-				$("#frame_dropped_container").hide();
-			}
-
-			$("#stats_panel").show();
-			lastStatsReceiveTime = now;
-
-			console.debug("Average incoming kbits/sec: " + ps.averageIncomingBitrate
-				+ " Current incoming kbits/sec: " + ps.currentIncomingBitrate
-				+ " video packetLost: " + ps.videoPacketsLost
-				+ " audio packetLost: " + ps.audioPacketsLost
-				+ " frame width: " + ps.frameWidth
-				+ " frame height: " + ps.frameHeight
-				+ " frame received: " + ps.framesReceived
-				+ " frame decoded: " + ps.framesDecoded
-				+ " frame dropped: " + ps.framesDropped
-				+ " video jitter average delay: " + ps.videoJitterAverageDelay
-				+ " audio jitter average delay: " + ps.audioJitterAverageDelay
-				+ " audio level: " + ps.audioLevel);
 		});
 
 		adaptor.on('notification:bitrateMeasurement', (obj) => {
@@ -697,7 +673,7 @@
 
       async function refreshDevices() {
         try {
-          const g = await adaptor.listDevices();
+          const g = await adaptor.media.listDevices();
           audioOutSel.innerHTML = g.audioOutputs.map(d => `<option value="${d.deviceId}">${d.label}</option>`).join('');
         } catch {}
       }
@@ -705,34 +681,38 @@
       refreshDevices();
 
       let currentId = '';
+      let session = null;
       startBtn.onclick = async () => {
 			currentId = streamIdEl.value.trim();
 			if (!currentId) { log('enter stream id'); return; }
 			try {
-				await adaptor.join({
-					role: 'viewer',
-					streamId: currentId,
+				session = adaptor.play(currentId, {
 					token: tokenEl.value.trim() || token || undefined,
 					subscriberId,
 					subscriberCode,
-					metaData
+					metaData,
+					remoteVideo: remote
 				});
+				window.session = session;
+				listenTo(session);
+				await session.ready();
+				session.enableStats(1000);
         } catch (e) {
-          log('join failed: ' + e.message);
+          log('play failed: ' + e.message);
         }
       };
 
-      stopBtn.onclick = () => { if (currentId) { adaptor.stop(currentId); stopBtn.disabled = true; } };
+      stopBtn.onclick = () => { if (session) { session.stop(); stopBtn.disabled = true; } };
 	  optionsBtn.addEventListener("click", toggleOptions, false);
 	  sendTextBtn.onclick = sendData;
 	  sendFileBtn.onclick = () => sendFileInput.click();
 	  sendFileInput.addEventListener("change", send_image);
 
       levelOn.onclick = async () => {
-        if (!currentId) return;
-        await adaptor.enableRemoteAudioLevel(currentId, (v) => { rlevel.textContent = 'level: ' + v.toFixed(2); }, 200);
+        if (!session) return;
+        await session.enableRemoteAudioLevel((v) => { rlevel.textContent = 'level: ' + v.toFixed(2); }, 200);
       };
-      levelOff.onclick = () => { if (currentId) { adaptor.disableRemoteAudioLevel(currentId); rlevel.textContent = 'level: 0.00'; } };
+      levelOff.onclick = () => { if (session) { session.disableRemoteAudioLevel(); rlevel.textContent = 'level: 0.00'; } };
 
       audioOutSel.onchange = async () => {
         const sinkId = audioOutSel.value;

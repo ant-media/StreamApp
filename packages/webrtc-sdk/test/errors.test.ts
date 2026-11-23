@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { StreamingClient } from '../src/client/streaming-client.js';
+import { WebRTCClient } from '../src/client/webrtc-client.js';
 
 if (typeof (global as any).MediaStream === 'undefined') {
   (global as any).MediaStream = class {} as any;
@@ -16,7 +16,7 @@ class MockPC {
 
 describe('error codes', () => {
   it('emits structured error events for data channel parse failures', async () => {
-    const adaptor = new StreamingClient({ websocketURL: 'wss://x', isPlayMode: true });
+    const adaptor = new WebRTCClient({ websocketURL: 'wss://x' });
     // @ts-ignore
     adaptor['handleTransportEvent']('initialized', undefined as any);
 

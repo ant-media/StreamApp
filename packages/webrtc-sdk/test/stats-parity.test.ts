@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { StreamingClient } from '../src/client/streaming-client.js';
+import { WebRTCClient } from '../src/client/webrtc-client.js';
 
 if (typeof (global as any).MediaStream === 'undefined') {
   (global as any).MediaStream = class {} as any;
@@ -21,7 +21,7 @@ class MockPC {
 
 describe('stats parity', () => {
   it('collects extended fields similar to v1', async () => {
-    const adaptor = new StreamingClient({ websocketURL: 'wss://x', isPlayMode: true });
+    const adaptor = new WebRTCClient({ websocketURL: 'wss://x' });
     // @ts-ignore
     adaptor['peers'].set('s1', { pc: new RTCPeerConnection() as any });
     const ps = await adaptor.getStats('s1');
@@ -39,7 +39,7 @@ describe('stats parity', () => {
 
 /** Client whose peer for s1 returns the given reports, one per getStats() call, then fails. */
 function withReports(...reports: any[][]) {
-  const client = new StreamingClient({ websocketURL: 'wss://x', isPlayMode: true });
+  const client = new WebRTCClient({ websocketURL: 'wss://x' });
   const getStats = async () => {
     const report = reports.shift();
     if (!report) throw new Error('peer closed');
@@ -62,6 +62,19 @@ describe('getStats', () => {
       framesDropped: 3,
       framesReceived: 95,
       videoPacketsReceived: 5,
+    });
+  });
+
+  it('reads a viewer\'s packet loss and jitter from inbound-rtp', async () => {
+    const client = withReports([
+      { type: 'inbound-rtp', kind: 'video', packetsLost: 4, jitter: 0.02, timestamp: 1000 },
+      { type: 'inbound-rtp', kind: 'audio', packetsLost: 1, jitter: 0.005, timestamp: 1000 },
+    ]);
+    expect(await client.getStats('s1')).toMatchObject({
+      videoPacketsLost: 4,
+      videoJitter: 0.02,
+      audioPacketsLost: 1,
+      audioJitter: 0.005,
     });
   });
 

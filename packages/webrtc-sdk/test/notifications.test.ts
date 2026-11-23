@@ -1,6 +1,5 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { StreamingClient } from '../src/client/streaming-client.js';
-import { ConferenceClient } from '../src/client/conference-client.js';
+import { WebRTCClient } from '../src/client/webrtc-client.js';
 import { SDKError } from '../src/core/errors.js';
 
 if (typeof (global as any).MediaStream === 'undefined') {
@@ -45,12 +44,9 @@ class MockWebSocket {
 }
 
 /** Client over the mocked socket, opened. */
-function openClient<C extends typeof StreamingClient | typeof ConferenceClient = typeof StreamingClient>(
-  opts: Record<string, unknown>,
-  Client: C = StreamingClient as C
-) {
+function openClient(opts: Record<string, unknown> = {}) {
   vi.stubGlobal('WebSocket', MockWebSocket);
-  const client = new Client({ websocketURL: 'wss://x', ...opts }) as InstanceType<C>;
+  const client = new WebRTCClient({ websocketURL: 'wss://x', ...opts });
   const ws = MockWebSocket.instances[MockWebSocket.instances.length - 1];
   ws.open();
   return { client, ws };
@@ -60,14 +56,14 @@ const tick = () => new Promise((r) => setTimeout(r, 0));
 
 /** Data-only publisher whose stream s1 is live, recording publish_finished. */
 async function livePublisher() {
-  const { client, ws } = openClient({ onlyDataChannel: true });
-  const live = client.publish('s1');
+  const { client, ws } = openClient();
+  const live = client.publish('s1', { dataOnly: true }).ready();
   await tick();
   ws.serverSend({ command: 'notification', definition: 'publish_started', streamId: 's1' });
-  await live;
+  const session = await live;
   const finished: string[] = [];
   client.on('publish_finished', ({ streamId }) => finished.push(streamId));
-  return { client, ws, finished };
+  return { client, ws, finished, session };
 }
 
 describe('server notifications are the only source of started/finished', () => {
@@ -76,11 +72,11 @@ describe('server notifications are the only source of started/finished', () => {
   });
 
   it('publish_started fires exactly once, and only from a server notification', async () => {
-    const { client: adaptor, ws } = openClient({ onlyDataChannel: true });
+    const { client: adaptor, ws } = openClient();
     const started: string[] = [];
     adaptor.on('publish_started', ({ streamId }) => started.push(streamId));
 
-    const live = adaptor.publish('s1');
+    const live = adaptor.publish('s1', { dataOnly: true }).ready();
     await tick();
     // the local offer used to emit publish_started here; it must not
     ws.serverSend({ command: 'start', streamId: 's1' });
@@ -95,11 +91,11 @@ describe('server notifications are the only source of started/finished', () => {
   });
 
   it('play_started is not emitted when answering the server offer', async () => {
-    const { client: adaptor, ws } = openClient({ isPlayMode: true });
+    const { client: adaptor, ws } = openClient();
     const started: string[] = [];
     adaptor.on('play_started', ({ streamId }) => started.push(streamId));
 
-    const live = adaptor.play('v1');
+    const live = adaptor.play('v1').ready();
     await tick();
     ws.serverSend({ command: 'takeConfiguration', streamId: 'v1', sdp: 'v=0\n', type: 'offer' });
     await tick();
@@ -120,10 +116,10 @@ describe('stop()', () => {
   });
 
   it('resolves on the server publish_finished, which is emitted once, and leaves no timer', async () => {
-    const { client, ws, finished } = await livePublisher();
+    const { client, ws, finished, session } = await livePublisher();
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     let resolved = false;
-    const stopped = Promise.resolve(client.stop('s1')).then(() => (resolved = true));
+    const stopped = session.stop().then(() => (resolved = true));
     await vi.advanceTimersByTimeAsync(0);
     expect(ws.sent.filter((m) => m.command === 'stop')).toEqual([{ command: 'stop', streamId: 's1' }]);
     expect(finished).toEqual([]);
@@ -140,13 +136,14 @@ describe('stop()', () => {
     expect(finished).toEqual(['s1', 's2']);
   });
 
-  it('resolves at once for an id this client does not know, sending and emitting nothing', async () => {
-    const { client, ws } = openClient({ onlyDataChannel: true });
+  it('resolves at once on an ended session, sending and emitting nothing', async () => {
+    const { client, ws, session } = await livePublisher();
+    ws.serverSend({ command: 'stop', streamId: 's1' });
     const finished = vi.fn();
     client.on('publish_finished', finished);
     client.on('play_finished', finished);
     let resolved = false;
-    void Promise.resolve(client.stop('ghost')).then(() => (resolved = true));
+    void session.stop().then(() => (resolved = true));
     await tick();
     expect(resolved).toBe(true);
     expect(ws.sent.filter((m) => m.command === 'stop')).toEqual([]);
@@ -155,21 +152,55 @@ describe('stop()', () => {
     expect(finished).not.toHaveBeenCalled();
   });
 
+  it('a session gets its finished event exactly once, however it ends, and nothing after it', async () => {
+    const ends: Record<string, (c: WebRTCClient, ws: MockWebSocket, s: { stop(): Promise<void> }) => unknown> = {
+      'stop(), server answers': async (_c, ws, s) => {
+        const stopping = s.stop();
+        await tick();
+        ws.serverSend({ command: 'notification', definition: 'publish_finished', streamId: 's1' });
+        await stopping;
+      },
+      'stop(), socket down': (_c, ws, s) => {
+        ws.close();
+        return s.stop();
+      },
+      'server stop frame': (_c, ws) => ws.serverSend({ command: 'stop', streamId: 's1' }),
+      'close()': (c) => c.close(),
+    };
+    for (const [how, end] of Object.entries(ends)) {
+      const { client, ws, session, finished } = await livePublisher();
+      const events: string[] = [];
+      session.on('publish_finished', () => events.push('publish_finished'));
+      session.on('data_received', () => events.push('data_received'));
+      session.on('error', () => events.push('error'));
+      // a finished notification that does not end the stream is the client's only
+      ws.serverSend({ command: 'notification', definition: 'publish_finished', streamId: 's1' });
+      expect([finished, events, session.state]).toEqual([['s1'], [], 'live']);
+      await end(client, ws, session);
+      // late frames and events about s1
+      ws.serverSend({ command: 'notification', definition: 'publish_finished', streamId: 's1' });
+      ws.serverSend({ command: 'error', definition: 'no_stream_exist', streamId: 's1' });
+      client.emit('data_received', { streamId: 's1', data: 'late' });
+      expect(events, how).toEqual(['publish_finished']);
+      client.close();
+    }
+  });
+
   it('emits locally and resolves at once when the socket is down', async () => {
-    const { client, ws, finished } = await livePublisher();
+    const { client, ws, finished, session } = await livePublisher();
     ws.close();
     const before = ws.sent.length;
-    await client.stop('s1');
+    await session.stop();
     expect(finished).toEqual(['s1']);
     expect(ws.sent).toHaveLength(before);
     client.close();
   });
 
   it('resolves after its timeout when the server stays silent, emitting locally once', async () => {
-    const { client, finished } = await livePublisher();
+    const { client, finished, session } = await livePublisher();
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     let resolved = false;
-    void Promise.resolve(client.stop('s1')).then(() => (resolved = true));
+    void session.stop().then(() => (resolved = true));
     await vi.advanceTimersByTimeAsync(2999);
     expect(finished).toEqual([]);
     expect(resolved).toBe(false);
@@ -188,7 +219,7 @@ describe('server error frames', () => {
   });
 
   it('reach the app as { error: definition, message: frame, streamId }', () => {
-    const { client, ws } = openClient({ isPlayMode: true });
+    const { client, ws } = openClient();
     const errors: unknown[] = [];
     client.on('error', (e) => errors.push(e));
     const frame = { command: 'error', definition: 'no_stream_exist', streamId: 's1' };
@@ -205,7 +236,7 @@ describe('queries resolve with the server response', () => {
   });
 
   // response shapes as WebSocketEnterpriseHandler sends them
-  const queries: Array<[string, (c: ConferenceClient) => Promise<unknown>, Record<string, unknown>]> = [
+  const queries: Array<[string, (c: WebRTCClient) => Promise<unknown>, Record<string, unknown>]> = [
     ['stream_information', (c) => c.getStreamInfo('s1'), { command: 'streamInformation', streamId: 's1', streamInfo: [] }],
     ['broadcast_object', (c) => c.getBroadcastObject('s1'), { command: 'notification', definition: 'broadcastObject', streamId: 's1', broadcast: '{}' }],
     ['subscriber_count', (c) => c.getSubscriberCount('s1'), { command: 'notification', definition: 'subscriberCount', streamId: 's1', count: 3 }],
@@ -217,7 +248,7 @@ describe('queries resolve with the server response', () => {
   ];
 
   it('each query resolves with its response, and its event still fires', async () => {
-    const { client, ws } = openClient({ isPlayMode: true }, ConferenceClient);
+    const { client, ws } = openClient();
     for (const [event, query, response] of queries) {
       const seen = vi.fn();
       client.on(event as 'track_list', seen);
@@ -233,7 +264,7 @@ describe('queries resolve with the server response', () => {
   });
 
   it('a server error for that stream rejects the query, so does the timeout', async () => {
-    const { client, ws } = openClient({ isPlayMode: true }, ConferenceClient);
+    const { client, ws } = openClient();
     const info = client.getStreamInfo('s1').catch((e: unknown) => e);
     await tick();
     ws.serverSend({ command: 'error', definition: 'no_stream_exist', streamId: 's1' });
@@ -264,7 +295,7 @@ describe('server frames that are top-level commands, not notification definition
   // (WebSocketCommunityHandler.sendRoomInformation, WebSocketEnterpriseHandler:1799/2862),
   // so keying them off `definition` never matched.
   it('routes roomInformation, streamInformation and trackList to named events', () => {
-    const { client: adaptor, ws } = openClient({ isPlayMode: true });
+    const { client: adaptor, ws } = openClient();
     const seen: Record<string, unknown> = {};
     adaptor.on('room_information', p => (seen.room = p));
     adaptor.on('stream_information', p => (seen.stream = p));
@@ -281,7 +312,7 @@ describe('server frames that are top-level commands, not notification definition
 
   // server constant is LEAVED_THE_ROOM = "leavedFromRoom" (WebSocketConstants.java:120)
   it('emits room_left for the leavedFromRoom definition the server actually sends', () => {
-    const { client: adaptor, ws } = openClient({ isPlayMode: true });
+    const { client: adaptor, ws } = openClient();
     const left: unknown[] = [];
     adaptor.on('room_left', p => left.push(p));
 
@@ -300,7 +331,7 @@ describe('notifications mapping', () => {
   });
 
   it('maps server notifications and closed/server_will_stop', async () => {
-    const { client: adaptor, ws } = openClient({ isPlayMode: false, mediaConstraints: { video: false, audio: false } });
+    const { client: adaptor, ws } = openClient({ mediaConstraints: { video: false, audio: false } });
     const events: string[] = [];
     adaptor.on('publish_started', () => events.push('publish_started'));
     adaptor.on('publish_finished', () => events.push('publish_finished'));

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { StreamingClient } from '../src/client/streaming-client.js';
+import { WebRTCClient } from '../src/client/webrtc-client.js';
 import { MediaManager } from '../src/core/media-manager.js';
 
 if (typeof (global as any).MediaStream === 'undefined') {
@@ -34,7 +34,7 @@ class MockWebSocket {
 describe('disableStats and close', () => {
   it('stops stats timer and emits closed on close()', async () => {
     vi.stubGlobal('WebSocket', MockWebSocket);
-    const adaptor = new StreamingClient({ websocketURL: 'wss://x', isPlayMode: true });
+    const adaptor = new WebRTCClient({ websocketURL: 'wss://x' });
     MockWebSocket.last.open();
 
     // install a dummy timer
@@ -50,15 +50,22 @@ describe('disableStats and close', () => {
     vi.unstubAllGlobals();
   });
 
+  it('media is the injected manager when given, else the client\'s own', () => {
+    const own = new WebRTCClient({ websocketURL: 'wss://x', localVideo: null });
+    expect(own.media).toBeInstanceOf(MediaManager);
+    const injected = new MediaManager({});
+    expect(new WebRTCClient({ websocketURL: 'wss://x', mediaManager: injected }).media).toBe(injected);
+  });
+
   it('close() disposes a media manager it created, not an injected one', () => {
-    const own = new StreamingClient({ websocketURL: 'wss://x', isPlayMode: true });
-    const ownDispose = vi.spyOn(own['media'], 'dispose');
+    const own = new WebRTCClient({ websocketURL: 'wss://x' });
+    const ownDispose = vi.spyOn(own.media, 'dispose');
     own.close();
     expect(ownDispose).toHaveBeenCalledTimes(1);
 
     const injected = new MediaManager({});
     const injectedDispose = vi.spyOn(injected, 'dispose');
-    new StreamingClient({ websocketURL: 'wss://x', isPlayMode: true, mediaManager: injected }).close();
+    new WebRTCClient({ websocketURL: 'wss://x', mediaManager: injected }).close();
     expect(injectedDispose).not.toHaveBeenCalled();
   });
 
@@ -70,8 +77,9 @@ describe('disableStats and close', () => {
       createMediaStreamSource: () => ({ connect: vi.fn(), disconnect: vi.fn() }),
       createAnalyser: () => ({ fftSize: 0, frequencyBinCount: 4, getByteTimeDomainData: vi.fn(), disconnect: vi.fn() }),
     })));
-    const remoteVideo = { srcObject: {} } as unknown as HTMLVideoElement;
-    const client = new StreamingClient({ websocketURL: 'wss://x', isPlayMode: true, remoteVideo });
+    const client = new WebRTCClient({ websocketURL: 'wss://x' });
+    // @ts-ignore private: the stream's remote media, as ontrack stores it
+    client['remoteStreams'].set('s1', {} as MediaStream);
     const level = vi.fn();
     await client.enableRemoteAudioLevel('s1', level, 10);
 

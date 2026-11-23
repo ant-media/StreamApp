@@ -153,7 +153,7 @@
 
     <script type="module">
       import {
-        StreamingClient,
+        WebRTCClient,
         getWebSocketURL,
         generateRandomString,
       } from "./js/index.js";
@@ -171,6 +171,7 @@
       const playlink = document.getElementById("playlink");
 
       let client = null;
+      let session = null;
       let currentId = "";
       let isPublisher = false;
 
@@ -188,43 +189,47 @@
 
       async function initClient() {
         if (!client) {
-          client = new StreamingClient({
+          client = new WebRTCClient({
             websocketURL,
-            onlyDataChannel: true,
           });
           window.adaptor = client;
 
           client.on("initialized", () => log("initialized"));
-          client.on("data_channel_opened", () => {
-            log("data channel opened");
-            sendBtn.disabled = false;
-          });
-          client.on("data_channel_closed", () => {
-            log("data channel closed");
-            sendBtn.disabled = true;
-          });
-          client.on("data_received", ({ data }) => {
-            const msg = typeof data === "string" ? data : data.byteLength + " bytes";
-            log("dc <- " + msg);
-            appendMessage("Received: " + msg);
-          });
-          client.on("publish_started", (o) => {
-            log("publish_started " + o.streamId);
-            isPublisher = true;
-            updateStatus(true, "Connected (Publisher)");
-          });
-          client.on("play_started", (o) => {
-            log("play_started " + o.streamId);
-            isPublisher = false;
-            updateStatus(true, "Connected (Player)");
-          });
-          client.on("publish_finished", () => updateStatus(false));
-          client.on("play_finished", () => updateStatus(false));
           client.on("error", (e) => log("error: " + (e.error || e.message || e)));
           
           await client.ready();
         }
         return client;
+      }
+
+      /** Events of one stream, on its session: each attempt gets fresh listeners. */
+      function listenTo(s) {
+        s.on("data_channel_opened", () => {
+          log("data channel opened");
+          sendBtn.disabled = false;
+        });
+        s.on("data_channel_closed", () => {
+          log("data channel closed");
+          sendBtn.disabled = true;
+        });
+        s.on("data_received", ({ data }) => {
+          const msg = typeof data === "string" ? data : data.byteLength + " bytes";
+          log("dc <- " + msg);
+          appendMessage("Received: " + msg);
+        });
+        s.on("publish_started", (o) => {
+          log("publish_started " + o.streamId);
+          isPublisher = true;
+          updateStatus(true, "Connected (Publisher)");
+        });
+        s.on("play_started", (o) => {
+          log("play_started " + o.streamId);
+          isPublisher = false;
+          updateStatus(true, "Connected (Player)");
+        });
+        s.on("publish_finished", () => updateStatus(false));
+        s.on("play_finished", () => updateStatus(false));
+        return s;
       }
 
       function updateStatus(connected, text = "Connected") {
@@ -252,11 +257,12 @@
           const sdk = await initClient();
           log("Attempting to join as player...");
           try {
-            await sdk.join({ role: "viewer", streamId: id });
+            session = await listenTo(sdk.play(id)).ready();
           } catch (e) {
             log("Join as player failed or timed out, attempting as publisher...");
-            await sdk.join({ role: "publisher", streamId: id });
+            session = await listenTo(sdk.publish(id, { dataOnly: true })).ready();
           }
+          window.session = session;
         } catch (e) {
           log("Connection failed: " + (e.message || e));
           updateStatus(false);
@@ -264,16 +270,16 @@
       };
 
       disconnectBtn.onclick = () => {
-        if (client && currentId) {
-          client.stop(currentId);
+        if (session) {
+          session.stop();
         }
       };
 
       sendBtn.onclick = async () => {
-        if (client && currentId) {
+        if (session) {
           const val = dataTextbox.value || "hello";
           try {
-            await client.sendData(currentId, val);
+            await session.sendData(val);
             log("dc -> " + val);
             appendMessage("Sent: " + val);
             dataTextbox.value = "";

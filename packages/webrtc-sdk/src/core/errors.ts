@@ -20,6 +20,8 @@ export type ErrorCode =
   | "data_channel_not_available"
   | "set_sink_id_failed"
   | "set_sink_id_unsupported"
+  | "session_ended"
+  | "session_not_live"
   | (string & {});
 
 /**

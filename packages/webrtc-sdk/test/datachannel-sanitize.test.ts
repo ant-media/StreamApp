@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { StreamingClient } from '../src/client/streaming-client.js';
+import { WebRTCClient } from '../src/client/webrtc-client.js';
 
 describe('data channel sanitize option', () => {
   beforeEach(() => {
@@ -22,7 +22,7 @@ describe('data channel sanitize option', () => {
   });
 
   it('escapes angle brackets in text messages when enabled', async () => {
-    const sdk = new StreamingClient({ websocketURL: 'ws://x', sanitizeDataChannelStrings: true, mediaConstraints: { audio: true, video: true } });
+    const sdk = new WebRTCClient({ websocketURL: 'ws://x', sanitizeDataChannelStrings: true, mediaConstraints: { audio: true, video: true } });
     const dc: any = { addEventListener: vi.fn(), removeEventListener: vi.fn(), send: vi.fn(), onmessage: null };
     // create a peer and inject data channel handler
     (sdk as any).peers.set('s1', { pc: new (global as any).RTCPeerConnection({}) });

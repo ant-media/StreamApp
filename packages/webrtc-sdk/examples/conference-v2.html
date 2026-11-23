@@ -154,7 +154,7 @@
     </div>
 
     <script type="module">
-      import { ConferenceClient } from './js/index.js';
+      import { WebRTCClient } from './js/index.js';
       import { getUrlParameter } from "./js/fetch.stream.js"
 	  import { generateRandomString, getWebSocketURL, errorHandler, updateBroadcastStatusInfo } from "./js/utility.js"
 
@@ -194,11 +194,9 @@
 
       const websocketURL = getWebSocketURL(location);
 
-      const client = new ConferenceClient({
+      const client = new WebRTCClient({
         websocketURL,
         localVideo: document.getElementById('localVideo'),
-        isPlayMode: playOnly,
-        onlyDataChannel: dcOnly,
         autoReconnect: true,
         mediaConstraints: { video: !dcOnly ? { width: { min: 176, max: 360 } } : !dcOnly, audio: !dcOnly },
         debug: true
@@ -206,6 +204,13 @@
 
       window.conferenceClient = client;
       window.adaptor = client;
+      let publishSession = null;
+      let playSession = null;
+
+      // camera preview before joining, as when the client opened it
+      if (!playOnly && !dcOnly) {
+        client.media.initLocalStream().catch(err => appendMessage(`Camera failed: ${err?.name || err?.message || err}`));
+      }
 
       const participants = new Map();
       let isCameraOff = false;
@@ -254,8 +259,8 @@
       }
 
       function updateMetadata() {
-        if (publishStreamId) {
-          client.updateStreamMetaData(publishStreamId, JSON.stringify(getUserMetadata()));
+        if (publishSession && publishSession.state !== 'ended') {
+          publishSession.updateStreamMetaData(JSON.stringify(getUserMetadata()));
         }
       }
 
@@ -320,20 +325,22 @@
 
         try {
           if (!playOnly) {
-            await client.publish({
-              streamId: publishStreamId,
+            publishSession = client.publish(publishStreamId, {
               roomId,
               token,
               subscriberId,
               subscriberCode,
               streamName: streamNameFromUrl || publishStreamId,
               metaData: metadata,
-              role
+              role,
+              dataOnly: dcOnly
             });
+            window.publishSession = publishSession;
+            listenToPublish(publishSession);
+            await publishSession.ready();
           }
 
-          await client.play({
-            streamId: roomId,
+          playSession = client.play(roomId, {
             roomId,
             token,
             subscriberId,
@@ -343,6 +350,9 @@
             disableTracksByDefault: false,
             userPublishId: publishStreamId
           });
+          window.playSession = playSession;
+          listenToPlay(playSession);
+          await playSession.ready();
 
           setJoinEnabled(false);
           setLeaveEnabled(true);
@@ -367,11 +377,11 @@
         setLeaveEnabled(false);
         toggleVideoSourceControls(false);
         broadcastingInfo.style.display = 'none';
-        if (publishStreamId) {
-          client.stop(publishStreamId);
+        if (publishSession) {
+          publishSession.stop();
         }
-        if (roomId) {
-          client.stop(roomId);
+        if (playSession) {
+          playSession.stop();
         }
         isPlayingRoom = false;
       }
@@ -381,10 +391,10 @@
         if (!message) return;
         const payload = { streamId: publishStreamId, eventType: 'CHAT_MESSAGE', message };
         try {
-          if (isDataChannelOpen && publishStreamId) {
-            await client.sendJSON(publishStreamId, payload);
-          } else if (isDataChannelOpen) {
-            await client.sendJSON(roomNameEl.value.trim(), payload);
+          if (isDataChannelOpen && publishSession) {
+            await publishSession.sendData(JSON.stringify(payload));
+          } else if (isDataChannelOpen && playSession) {
+            await playSession.sendData(JSON.stringify(payload));
           } else {
             appendMessage('Data channel is not open.');
             return;
@@ -399,12 +409,12 @@
       async function switchVideoMode(mode) {
         try {
           if (mode === 'screen') {
-            await client.startScreenShare();
+            await client.media.startScreenShare();
           } else if (mode === 'screen+camera') {
-            await client.startScreenWithCameraOverlay();
+            await client.media.startScreenWithCameraOverlay();
           } else {
-            await client.stopScreenShare();
-            await client.turnOnLocalCamera();
+            await client.media.stopScreenShare();
+            await client.media.turnOnLocalCamera();
           }
         } catch (err) {
           appendMessage(`Switch video failed: ${err?.message || err?.error || err}`);
@@ -414,7 +424,7 @@
 
       async function turnOffCamera() {
         try {
-          await client.turnOffLocalCamera();
+          client.media.turnOffLocalCamera();
           isCameraOff = true;
           handleCameraButtons();
           sendNotificationEvent('CAM_TURNED_OFF');
@@ -426,7 +436,7 @@
 
       async function turnOnCamera() {
         try {
-          await client.turnOnLocalCamera();
+          await client.media.turnOnLocalCamera();
           isCameraOff = false;
           handleCameraButtons();
           sendNotificationEvent('CAM_TURNED_ON');
@@ -437,7 +447,7 @@
       }
 
       function muteMic() {
-        client.muteLocalMic();
+        client.media.muteLocalMic();
         isMicMuted = true;
         handleMicButtons();
         sendNotificationEvent('MIC_MUTED');
@@ -445,7 +455,7 @@
       }
 
       function unmuteMic() {
-        client.unmuteLocalMic();
+        client.media.unmuteLocalMic();
         isMicMuted = false;
         handleMicButtons();
         sendNotificationEvent('MIC_UNMUTED');
@@ -459,8 +469,8 @@
         }
         const payload = { streamId: publishStreamId, eventType };
         try {
-          if (publishStreamId) {
-            client.sendJSON(publishStreamId, payload);
+          if (publishSession) {
+            publishSession.sendData(JSON.stringify(payload));
           }
         } catch (err) {
           log('Notification send failed', err);
@@ -549,7 +559,7 @@
       }
 
       volumeSlider.addEventListener('input', () => {
-        client.setVolumeLevel(parseFloat(volumeSlider.value));
+        client.media.setVolumeLevel(parseFloat(volumeSlider.value));
       });
 
       joinBtn.addEventListener('click', handleJoin);
@@ -582,40 +592,73 @@
         }
       });
 
-      client.on('publish_started', ({ streamId }) => {
-        log('publish started', streamId);
-        setJoinEnabled(false);
-        setLeaveEnabled(true);
-        startBroadcastingAnimation();
-      });
+      // events of one stream go on its session: each join gets fresh listeners
+      function listenToStream(s) {
+        s.on('data_channel_opened', () => {
+          log('data channel opened');
+          isDataChannelOpen = true;
+        });
 
-      client.on('play_started', ({ streamId }) => {
-        log('play started', streamId);
-        if (streamId === roomNameEl.value.trim()) {
+        s.on('data_channel_closed', () => {
+          log('data channel closed');
+          isDataChannelOpen = false;
+        });
+
+        s.on('data_received', handleNotificationEvent);
+
+        s.on('ice_connection_state_changed', ({ state, streamId }) => {
+          log('ICE state', state, streamId);
+          if (state === 'failed' || state === 'closed') {
+            requestBroadcastObject(roomNameEl.value.trim());
+          }
+        });
+      }
+
+      function listenToPublish(s) {
+        listenToStream(s);
+        s.on('publish_started', ({ streamId }) => {
+          log('publish started', streamId);
+          setJoinEnabled(false);
+          setLeaveEnabled(true);
+          startBroadcastingAnimation();
+        });
+
+        s.on('reconnection_attempt_for_publisher', () => {
+          log('Reconnection attempt (publisher)');
+        });
+      }
+
+      function listenToPlay(s) {
+        listenToStream(s);
+        s.on('play_started', ({ streamId }) => {
+          log('play started', streamId);
           isPlayingRoom = true;
           requestBroadcastObject(streamId);
-        }
-      });
+        });
 
-      client.on('play_finished', ({ streamId }) => {
-        log('play finished', streamId);
-        if (streamId === roomNameEl.value.trim()) {
+        s.on('play_finished', ({ streamId }) => {
+          log('play finished', streamId);
           isPlayingRoom = false;
           removeAllRemoteTiles();
-        }
-      });
+        });
 
-      client.on('data_channel_opened', () => {
-        log('data channel opened');
-        isDataChannelOpen = true;
-      });
+        s.on('newTrackAvailable', playVideo);
 
-      client.on('data_channel_closed', () => {
-        log('data channel closed');
-        isDataChannelOpen = false;
-      });
+        s.on('track_list_updated', () => requestBroadcastObject(roomNameEl.value.trim()));
 
-      client.on('data_received', handleNotificationEvent);
+        s.on('video_track_assignments', ({ payload }) => {
+          payload.forEach(item => {
+            const overlay = document.getElementById('overlay-' + item.videoLabel);
+            if (overlay != null) {
+              overlay.innerHTML = item.videoLabel + '->' + item.trackId;
+            }
+          });
+        });
+
+        s.on('reconnection_attempt_for_player', () => {
+          log('Reconnection attempt (player)');
+        });
+      }
 
       function playVideo(obj) {
         // EXACT copy of conference.html playVideo function
@@ -649,35 +692,7 @@
         };
       }
 
-      client.on('newTrackAvailable', playVideo);
-
       client.on('broadcast_object', handleBroadcastObject);
-
-      client.on('track_list_updated', () => requestBroadcastObject(roomNameEl.value.trim()));
-
-      client.on('video_track_assignments', ({ payload }) => {
-        payload.forEach(item => {
-          const overlay = document.getElementById('overlay-' + item.videoLabel);
-          if (overlay != null) {
-            overlay.innerHTML = item.videoLabel + '->' + item.trackId;
-          }
-        });
-      });
-
-      client.on('ice_connection_state_changed', ({ state, streamId }) => {
-        log('ICE state', state, streamId);
-        if (state === 'failed' || state === 'closed') {
-          requestBroadcastObject(roomNameEl.value.trim());
-        }
-      });
-
-      client.on('reconnection_attempt_for_publisher', () => {
-        log('Reconnection attempt (publisher)');
-      });
-
-      client.on('reconnection_attempt_for_player', () => {
-        log('Reconnection attempt (player)');
-      });
 
       client.on('error', ({ error, streamId }) => {
         appendMessage(`Error: ${error}${streamId ? ` (${streamId})` : ''}`);

@@ -183,12 +183,5 @@ export interface EventMap {
   [k: `notification:${string}`]: unknown;
 }
 
-/** Unsubscribe handle returned by {@link TypedEmitter.on} / {@link TypedEmitter.once}. */
+/** Returned by `on()` and `once()`; removes that handler. */
 export type Unsubscribe = () => void;
-
-export interface TypedEmitter<M extends object> {
-  on<K extends keyof M>(event: K, handler: (payload: M[K]) => void): Unsubscribe;
-  off<K extends keyof M>(event: K, handler: (payload: M[K]) => void): void;
-  once<K extends keyof M>(event: K, handler: (payload: M[K]) => void): Unsubscribe;
-  removeAllListeners(event?: keyof M): void;
-}

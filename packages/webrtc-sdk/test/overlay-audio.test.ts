@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { StreamingClient } from '../src/client/streaming-client.js';
+import { WebRTCClient } from '../src/client/webrtc-client.js';
 
 // Minimal DOM/media mocks
 class MockTrack {
@@ -96,23 +96,23 @@ describe('overlay and audio utilities', () => {
 
   it('starts and stops screen+camera overlay without throwing', async () => {
     const local = { srcObject: null } as unknown as HTMLVideoElement;
-    const sdk = new StreamingClient({ websocketURL: 'ws://x', localVideo: local, mediaConstraints: { audio: true, video: true } });
+    const sdk = new WebRTCClient({ websocketURL: 'ws://x', localVideo: local, mediaConstraints: { audio: true, video: true } });
     // we don’t exercise ws init here
-    await sdk['media'].initLocalStream();
-    await expect(sdk.startScreenWithCameraOverlay()).resolves.toBeUndefined();
-    await expect(sdk.stopScreenWithCameraOverlay()).resolves.toBeUndefined();
+    await sdk.media.initLocalStream();
+    await expect(sdk.media.startScreenWithCameraOverlay()).resolves.toBeUndefined();
+    await expect(sdk.media.stopScreenWithCameraOverlay()).resolves.toBeUndefined();
   });
 
   it('enables and disables audio level meter', async () => {
     const local = { srcObject: null } as unknown as HTMLVideoElement;
-    const sdk = new StreamingClient({ websocketURL: 'ws://x', localVideo: local, mediaConstraints: { audio: true, video: true } });
-    await sdk['media'].initLocalStream();
+    const sdk = new WebRTCClient({ websocketURL: 'ws://x', localVideo: local, mediaConstraints: { audio: true, video: true } });
+    await sdk.media.initLocalStream();
     let last = 0;
-    await expect(sdk.enableAudioLevelForLocalStream(v => { last = v; }, 50)).resolves.toBeUndefined();
+    await expect(sdk.media.enableAudioLevelForLocalStream(v => { last = v; }, 50)).resolves.toBeUndefined();
     // let a couple of intervals tick
     await new Promise(r => setTimeout(r, 120));
     expect(typeof last).toBe('number');
-    sdk.disableAudioLevelForLocalStream();
+    sdk.media.disableAudioLevelForLocalStream();
   });
 });
 

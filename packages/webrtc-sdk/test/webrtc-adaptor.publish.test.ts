@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { StreamingClient } from '../src/client/streaming-client.js';
+import { WebRTCClient } from '../src/client/webrtc-client.js';
 
 // Provide MediaStream in Node if missing
 if (typeof (global as any).MediaStream === 'undefined') {
@@ -18,6 +18,7 @@ try {
           ms.getAudioTracks = () => [];
           return ms as MediaStream;
         }),
+        enumerateDevices: vi.fn(async () => []),
       },
     },
     configurable: true,
@@ -42,10 +43,10 @@ class MockPC {
 
 // Mock WebSocketAdaptor inside instance by monkey patching send
 
-describe('StreamingClient publish flow', () => {
+describe('WebRTCClient publish flow', () => {
   it('sends publish then takeConfiguration after start', async () => {
     const sent: any[] = [];
-    const adaptor = new StreamingClient({ websocketURL: 'wss://x', isPlayMode: false, mediaConstraints: { video: false, audio: false } });
+    const adaptor = new WebRTCClient({ websocketURL: 'wss://x', mediaConstraints: { video: false, audio: false } });
     // @ts-ignore access private
     adaptor['ws'] = { send: (t: string) => sent.push(JSON.parse(t)), isConnected: () => true } as any;
 
@@ -54,7 +55,7 @@ describe('StreamingClient publish flow', () => {
     adaptor['handleTransportEvent']('initialized', undefined as any);
 
     // resolves only on publish_started, which this test does not send
-    const publishing = adaptor.publish('s1').catch(() => {});
+    const publishing = adaptor.publish('s1').ready().catch(() => {});
     await new Promise((r) => setTimeout(r, 0));
     // find first publish ignoring the initial getIceServerConfig
     const firstPublish = sent.find((m) => m.command === 'publish');

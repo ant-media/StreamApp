@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { StreamingClient } from '../src/client/streaming-client.js';
+import { WebRTCClient } from '../src/client/webrtc-client.js';
 
 if (typeof (global as any).MediaStream === 'undefined') {
   (global as any).MediaStream = class {} as any;
@@ -24,17 +24,17 @@ class MockPC {
 (global as any).RTCSessionDescription = function (x: any) { return x; };
 
 
-describe('StreamingClient play flow', () => {
+describe('WebRTCClient play flow', () => {
   it('answers on server offer', async () => {
     const sent: any[] = [];
-    const adaptor = new StreamingClient({ websocketURL: 'wss://x', isPlayMode: true });
+    const adaptor = new WebRTCClient({ websocketURL: 'wss://x' });
     // @ts-ignore
     adaptor['ws'] = { send: (t: string) => sent.push(JSON.parse(t)), isConnected: () => true } as any;
     // @ts-ignore
     adaptor['handleTransportEvent']('initialized', undefined as any);
 
     // resolves only on play_started, which this test does not send
-    const playing = adaptor.play('v1').catch(() => {});
+    const playing = adaptor.play('v1').ready().catch(() => {});
     await new Promise((r) => setTimeout(r, 0));
 
     // server sends offer

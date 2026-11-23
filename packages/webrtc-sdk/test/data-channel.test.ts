@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { StreamingClient } from '../src/client/streaming-client.js';
+import { WebRTCClient } from '../src/client/webrtc-client.js';
 import { SDKError } from '../src/core/errors.js';
 
 if (typeof (global as any).MediaStream === 'undefined') {
@@ -43,9 +43,9 @@ const chunk = (token: number, bytes: number[]) => {
   return u8.buffer;
 };
 
-/** Play-mode client with a data channel for `streamId`, recording data_received. */
+/** Client with a data channel for `streamId`, recording data_received. */
 function withChannel(streamIds: string[] = ['s1']) {
-  const client = new StreamingClient({ websocketURL: 'wss://x', isPlayMode: true });
+  const client = new WebRTCClient({ websocketURL: 'wss://x' });
   const received: Array<{ streamId: string; data: any }> = [];
   client.on('data_received', (e) => received.push(e));
   const dcs = streamIds.map((id) => {

@@ -275,16 +275,6 @@
               </button>
             </div>
           </div>
-          <div class="custom-control custom-switch">
-            <input
-              type="checkbox"
-              class="custom-control-input"
-              id="sanitize"
-            />
-            <label class="custom-control-label" for="sanitize"
-              >Sanitize Strings</label
-            >
-          </div>
         </div>
 
         <div class="form-group col-sm-12 text-center" id="offlineInfo">
@@ -344,7 +334,7 @@
 
     <script type="module">
       import {
-        StreamingClient,
+        WebRTCClient,
         getWebSocketURL,
         generateRandomString,
       } from "./js/index.js";
@@ -362,7 +352,6 @@
       const dataTextbox = document.getElementById("dataTextbox");
       const sendTextBtn = document.getElementById("sendText");
       const sendBinBtn = document.getElementById("sendBin");
-      const sanitizeCb = document.getElementById("sanitize");
       const statsPanel = document.getElementById("stats_panel");
       const statsContent = document.getElementById("stats_content");
       const startShareBtn = document.getElementById("startShare");
@@ -398,13 +387,16 @@
 
       const websocketURL = getWebSocketURL(window.location);
 
-      const adaptor = new StreamingClient({
+      const adaptor = new WebRTCClient({
         websocketURL,
         localVideo: localVideo,
-        isPlayMode: false,
         mediaConstraints: { video: true, audio: true },
       });
       window.adaptor = adaptor;
+      // camera preview before publishing
+      adaptor.media
+        .initLocalStream()
+        .catch((e) => log("camera/microphone failed: " + (e.name || e.message)));
 
       optionsBtn.onclick = () => {
         $(".options").toggle();
@@ -416,30 +408,71 @@
         stopBtn.disabled = true;
       });
 
-      adaptor.on("publish_started", (o) => {
-        log("publish_started " + o.streamId);
-        stopBtn.disabled = false;
-        startBtn.disabled = true;
-        offlineInfo.style.display = "none";
-        broadcastingInfo.style.display = "block";
-        playlink.href = "./play-v2.html?id=" + o.streamId;
-        statsPanel.style.display = "block";
-        adaptor.enableStats(o.streamId, 2000);
-      });
+      /** Events of one stream, on its session: a new publish gets fresh listeners. */
+      function listenTo(s) {
+        s.on("publish_started", (o) => {
+          log("publish_started " + o.streamId);
+          stopBtn.disabled = false;
+          startBtn.disabled = true;
+          offlineInfo.style.display = "none";
+          broadcastingInfo.style.display = "block";
+          playlink.href = "./play-v2.html?id=" + o.streamId;
+          statsPanel.style.display = "block";
+        });
 
-      adaptor.on("publish_finished", (o) => {
-        log("publish_finished " + o.streamId);
-        stopBtn.disabled = true;
-        startBtn.disabled = false;
-        offlineInfo.style.display = "block";
-        broadcastingInfo.style.display = "none";
-        statsPanel.style.display = "none";
-      });
+        s.on("publish_finished", (o) => {
+          log("publish_finished " + o.streamId);
+          stopBtn.disabled = true;
+          startBtn.disabled = false;
+          offlineInfo.style.display = "block";
+          broadcastingInfo.style.display = "none";
+          statsPanel.style.display = "none";
+        });
 
-      adaptor.on("ice_connection_state_changed", ({ state }) =>
-        log("ice: " + state)
-      );
-      adaptor.on("reconnected", ({ streamId }) => log("reconnected " + streamId));
+        s.on("ice_connection_state_changed", ({ state }) =>
+          log("ice: " + state)
+        );
+        s.on("reconnected", ({ streamId }) => log("reconnected " + streamId));
+
+        s.on("data_channel_opened", () => {
+          log("data channel opened");
+          sendTextBtn.disabled = false;
+          sendBinBtn.disabled = false;
+        });
+
+        s.on("data_channel_closed", () => {
+          log("data channel closed");
+          sendTextBtn.disabled = true;
+          sendBinBtn.disabled = true;
+        });
+
+        s.on("data_received", ({ data }) => {
+          if (typeof data === "string") {
+            log("dc <- " + data);
+            const div = document.createElement("div");
+            div.textContent = "Received: " + data;
+            messagesArea.appendChild(div);
+            messagesArea.scrollTop = messagesArea.scrollHeight;
+          } else {
+            log("dc <- binary " + (data.byteLength || 0) + " bytes");
+            const div = document.createElement("div");
+            div.textContent = "Received binary: " + (data.byteLength || 0) + " bytes";
+            messagesArea.appendChild(div);
+            messagesArea.scrollTop = messagesArea.scrollHeight;
+          }
+        });
+
+        s.on("updated_stats", (ps) => {
+          statsContent.innerHTML = `
+            <div>Total Bytes Sent: ${ps.totalBytesSent}</div>
+            <div>Total Bytes Received: ${ps.totalBytesReceived}</div>
+            ${ps.currentOutgoingBitrate ? `<div>Current Outgoing Bitrate: ${ps.currentOutgoingBitrate} kbps</div>` : ""}
+            ${ps.videoPacketsLost !== undefined ? `<div>Video Packets Lost: ${ps.videoPacketsLost}</div>` : ""}
+            ${ps.audioPacketsLost !== undefined ? `<div>Audio Packets Lost: ${ps.audioPacketsLost}</div>` : ""}
+            ${ps.frameWidth ? `<div>Resolution: ${ps.frameWidth}x${ps.frameHeight}</div>` : ""}
+          `;
+        });
+      }
 
       adaptor.on("devices_updated", (g) => {
         videoSel.innerHTML = g.videoInputs
@@ -453,85 +486,44 @@
       });
 
       refreshBtn.onclick = async () => {
-        await adaptor.listDevices();
+        await adaptor.media.listDevices();
       };
-
-      adaptor.on("data_channel_opened", () => {
-        log("data channel opened");
-        sendTextBtn.disabled = false;
-        sendBinBtn.disabled = false;
-      });
-
-      adaptor.on("data_channel_closed", () => {
-        log("data channel closed");
-        sendTextBtn.disabled = true;
-        sendBinBtn.disabled = true;
-      });
-
-      adaptor.on("data_received", ({ data }) => {
-        if (typeof data === "string") {
-          log("dc <- " + data);
-          const div = document.createElement("div");
-          div.textContent = "Received: " + data;
-          messagesArea.appendChild(div);
-          messagesArea.scrollTop = messagesArea.scrollHeight;
-        } else {
-          log("dc <- binary " + (data.byteLength || 0) + " bytes");
-          const div = document.createElement("div");
-          div.textContent = "Received binary: " + (data.byteLength || 0) + " bytes";
-          messagesArea.appendChild(div);
-          messagesArea.scrollTop = messagesArea.scrollHeight;
-        }
-      });
-
-      sanitizeCb.onchange = () =>
-        adaptor.setSanitizeDataChannelStrings(sanitizeCb.checked);
-
-      adaptor.on("updated_stats", (ps) => {
-        statsContent.innerHTML = `
-          <div>Total Bytes Sent: ${ps.totalBytesSent}</div>
-          <div>Total Bytes Received: ${ps.totalBytesReceived}</div>
-          ${ps.currentOutgoingBitrate ? `<div>Current Outgoing Bitrate: ${ps.currentOutgoingBitrate} kbps</div>` : ""}
-          ${ps.videoPacketsLost !== undefined ? `<div>Video Packets Lost: ${ps.videoPacketsLost}</div>` : ""}
-          ${ps.audioPacketsLost !== undefined ? `<div>Audio Packets Lost: ${ps.audioPacketsLost}</div>` : ""}
-          ${ps.frameWidth ? `<div>Resolution: ${ps.frameWidth}x${ps.frameHeight}</div>` : ""}
-        `;
-      });
 
       adaptor.on("error", (e) => log("error: " + e.error));
 
-      let currentId = "";
+      let session = null;
       startBtn.onclick = async () => {
         const id = streamIdEl.value || "stream_" + generateRandomString(6);
         try {
-          await adaptor.join({
-            role: "publisher",
-            streamId: id,
+          session = adaptor.publish(id, {
             token: tokenEl.value.trim() || undefined,
           });
-          currentId = id;
+          window.session = session;
+          listenTo(session);
+          await session.ready();
+          session.enableStats(2000);
           startShareBtn.disabled = false;
         } catch (e) {
-          log("join failed: " + e.message);
+          log("publish failed: " + e.message);
         }
       };
 
       stopBtn.onclick = () => {
-        if (currentId) adaptor.stop(currentId);
+        if (session) session.stop();
       };
 
       videoSel.onchange = async () => {
-        await adaptor.selectVideoInput(videoSel.value);
+        await adaptor.media.selectVideoInput(videoSel.value);
       };
       audioSel.onchange = async () => {
-        await adaptor.selectAudioInput(audioSel.value);
+        await adaptor.media.selectAudioInput(audioSel.value);
       };
 
       sendTextBtn.onclick = async () => {
-        if (!currentId) return;
+        if (!session) return;
         const val = dataTextbox.value || "hello";
         try {
-          await adaptor.sendData(currentId, val);
+          await session.sendData(val);
           log("dc -> " + val);
           const div = document.createElement("div");
           div.textContent = "Sent: " + val;
@@ -544,12 +536,12 @@
       };
 
       sendBinBtn.onclick = async () => {
-        if (!currentId) return;
+        if (!session) return;
         try {
           const size = 128 * 1024;
           const buf = new Uint8Array(size);
           for (let i = 0; i < size; i++) buf[i] = i % 251;
-          await adaptor.sendData(currentId, buf.buffer);
+          await session.sendData(buf.buffer);
           log("dc -> binary 131072 bytes");
           const div = document.createElement("div");
           div.textContent = "Sent binary: 131072 bytes";
@@ -562,7 +554,7 @@
 
       startShareBtn.onclick = async () => {
         try {
-          await adaptor.startScreenShare();
+          await adaptor.media.startScreenShare();
           startShareBtn.disabled = true;
           stopShareBtn.disabled = false;
           log("screen share started");
@@ -572,7 +564,7 @@
       };
       stopShareBtn.onclick = async () => {
         try {
-          await adaptor.stopScreenShare();
+          await adaptor.media.stopScreenShare();
           startShareBtn.disabled = false;
           stopShareBtn.disabled = true;
           log("screen share stopped");
@@ -583,7 +575,7 @@
 
       startOverlayBtn.onclick = async () => {
         try {
-          await adaptor.startScreenWithCameraOverlay();
+          await adaptor.media.startScreenWithCameraOverlay();
           startOverlayBtn.disabled = true;
           stopOverlayBtn.disabled = false;
           log("overlay started");
@@ -593,7 +585,7 @@
       };
       stopOverlayBtn.onclick = async () => {
         try {
-          await adaptor.stopScreenWithCameraOverlay();
+          await adaptor.media.stopScreenWithCameraOverlay();
           startOverlayBtn.disabled = false;
           stopOverlayBtn.disabled = true;
           log("overlay stopped");
@@ -603,66 +595,66 @@
       };
 
       turnOffCamBtn.onclick = () => {
-        adaptor.turnOffLocalCamera();
+        adaptor.media.turnOffLocalCamera();
         log("camera turned off");
       };
       turnOnCamBtn.onclick = () => {
-        adaptor.turnOnLocalCamera();
+        adaptor.media.turnOnLocalCamera();
         log("camera turned on");
       };
 
       muteMicBtn.onclick = () => {
-        adaptor.muteLocalMic();
+        adaptor.media.muteLocalMic();
         log("mic muted");
       };
       unmuteMicBtn.onclick = () => {
-        adaptor.unmuteLocalMic();
+        adaptor.media.unmuteLocalMic();
         log("mic unmuted");
       };
       pauseAudioBtn.onclick = () => {
-        adaptor.pauseTrack("audio");
+        adaptor.media.pauseLocalTrack("audio");
         log("audio paused");
       };
       resumeAudioBtn.onclick = () => {
-        adaptor.resumeTrack("audio");
+        adaptor.media.resumeLocalTrack("audio");
         log("audio resumed");
       };
       pauseVideoBtn.onclick = () => {
-        adaptor.pauseTrack("video");
+        adaptor.media.pauseLocalTrack("video");
         log("video paused");
       };
       resumeVideoBtn.onclick = () => {
-        adaptor.resumeTrack("video");
+        adaptor.media.resumeLocalTrack("video");
         log("video resumed");
       };
 
       applyBwBtn.onclick = async () => {
-        if (!currentId) return;
+        if (!session) return;
         const val = parseInt(maxBandwidthInput.value || "600", 10);
-        await adaptor.changeBandwidth(currentId, isFinite(val) ? val : 600);
+        await session.changeBandwidth(isFinite(val) ? val : 600);
         log("bandwidth applied: " + (isFinite(val) ? val : 600));
       };
       unlimitedBwBtn.onclick = async () => {
-        if (!currentId) return;
-        await adaptor.changeBandwidth(currentId, "unlimited");
+        if (!session) return;
+        await session.changeBandwidth("unlimited");
         log("bandwidth unlimited");
       };
       applyDegradBtn.onclick = async () => {
-        if (!currentId) return;
-        await adaptor.setDegradationPreference(currentId, degradSel.value);
+        if (!session) return;
+        await session.setDegradationPreference(degradSel.value);
         log("degradation set to " + degradSel.value);
       };
 
       volInput.oninput = () => {
-        adaptor.setVolumeLevel(parseFloat(volInput.value));
+        adaptor.media.setVolumeLevel(parseFloat(volInput.value));
       };
       meterOnBtn.onclick = async () => {
-        await adaptor.enableAudioLevelForLocalStream((v) => {
+        await adaptor.media.enableAudioLevelForLocalStream((v) => {
           levelText.textContent = "level: " + v.toFixed(2);
         }, 200);
       };
       meterOffBtn.onclick = () => {
-        adaptor.disableAudioLevelForLocalStream();
+        adaptor.media.disableAudioLevelForLocalStream();
         levelText.textContent = "level: 0.00";
       };
 

@@ -1,34 +1,19 @@
 import { Logger, type LogLevel } from "../utils/logger.js";
 
-import { Emitter } from "./emitter.js";
-import type { EventMap } from "./events.js";
-
-/**
- * Minimal interface implemented by the signaling transport.
- */
-export interface IWebSocketAdaptor {
-  isConnected(): boolean;
-  isConnecting(): boolean;
-  connect(): void;
-  /** False when the socket is not open; nothing is sent then. */
-  send(text: string): boolean;
-  close(): void;
-}
-
 /**
  * Configuration options for {@link WebSocketAdaptor}.
  */
 export interface WebSocketAdaptorOptions {
   websocketURL: string;
-  webrtcadaptor: { notifyEventListeners: (info: string, obj?: unknown) => void };
+  /** Called with `initialized`, `closed`, `error` and the command of every server frame. */
+  onEvent: (info: string, obj?: unknown) => void;
   debug?: boolean | LogLevel;
 }
 
 /**
- * Thin wrapper around WebSocket that adapts Ant Media's signaling protocol
- * and emits typed events to the adaptor.
+ * Thin wrapper around WebSocket that adapts Ant Media's signaling protocol.
  */
-export class WebSocketAdaptor extends Emitter<EventMap> implements IWebSocketAdaptor {
+export class WebSocketAdaptor {
   private ws?: WebSocket;
   private opts: WebSocketAdaptorOptions;
   private log: Logger;
@@ -38,7 +23,6 @@ export class WebSocketAdaptor extends Emitter<EventMap> implements IWebSocketAda
    * Create a new WebSocket adaptor.
    */
   constructor(opts: WebSocketAdaptorOptions) {
-    super();
     this.opts = opts;
     this.log = new Logger(
       typeof opts.debug === "string" ? opts.debug : opts.debug ? "debug" : "info"
@@ -70,7 +54,7 @@ export class WebSocketAdaptor extends Emitter<EventMap> implements IWebSocketAda
     ws.onopen = () => {
       this.log.info("websocket connected");
       this.startPing();
-      this.opts.webrtcadaptor.notifyEventListeners("initialized");
+      this.opts.onEvent("initialized");
     };
 
     ws.onmessage = ev => {
@@ -78,7 +62,7 @@ export class WebSocketAdaptor extends Emitter<EventMap> implements IWebSocketAda
       try {
         const obj = JSON.parse(ev.data);
         if (obj && obj.command) {
-          this.opts.webrtcadaptor.notifyEventListeners(obj.command, obj);
+          this.opts.onEvent(obj.command, obj);
         }
       } catch (e) {
         this.log.warn("ws message parse failed", e);
@@ -90,13 +74,13 @@ export class WebSocketAdaptor extends Emitter<EventMap> implements IWebSocketAda
       this.log.error("websocket error", e);
       // reported like a server error frame; the close that follows starts the reconnect
       const frame = { definition: "WebSocketNotConnected" };
-      this.opts.webrtcadaptor.notifyEventListeners("error", frame);
+      this.opts.onEvent("error", frame);
     };
 
     ws.onclose = ev => {
       this.clearPing();
       this.log.warn("websocket closed");
-      this.opts.webrtcadaptor.notifyEventListeners("closed", ev);
+      this.opts.onEvent("closed", ev);
     };
   }
 

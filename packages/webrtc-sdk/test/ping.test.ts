@@ -11,7 +11,7 @@ describe('websocket ping', () => {
   it('sends periodic ping after startPing', async () => {
     vi.useFakeTimers();
     const sends: any[] = [];
-    const wsa = new WebSocketAdaptor({ webrtcadaptor: { notifyEventListeners: () => {} } } as any);
+    const wsa = new WebSocketAdaptor({ onEvent: () => {} } as any);
     // @ts-ignore private
     wsa['ws'] = { readyState: 1, send: (t: string) => sends.push(JSON.parse(t)) } as any;
     // @ts-ignore private

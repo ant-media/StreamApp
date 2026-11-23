@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { StreamingClient } from '../src/client/streaming-client.js';
+import { WebRTCClient } from '../src/client/webrtc-client.js';
 
 if (typeof (global as any).MediaStream === 'undefined') {
   (global as any).MediaStream = class {} as any;
@@ -70,9 +70,8 @@ const cmds = (ws: MockWebSocket, command: string) => ws.sent.filter(m => m.comma
 
 /** Client over the mocked socket, opened, with a deterministic (jitter-free) backoff. */
 async function makeClient(opts: { autoReconnect?: boolean } = {}) {
-  const client = new StreamingClient({
+  const client = new WebRTCClient({
     websocketURL: 'wss://x',
-    onlyDataChannel: true,
     autoReconnect: opts.autoReconnect ?? true,
     reconnectConfig: { backoff: 'exp', baseMs: 500, maxMs: 8000, jitter: 0 },
   });
@@ -83,7 +82,7 @@ async function makeClient(opts: { autoReconnect?: boolean } = {}) {
 }
 
 /** Drive the peer for a stream into an ICE state and fire its handler. */
-function setIce(client: StreamingClient, streamId: string, state: string) {
+function setIce(client: WebRTCClient, streamId: string, state: string) {
   // @ts-ignore private
   const ctx = client['peers'].get(streamId);
   if (!ctx) throw new Error(`no peer for ${streamId}`);
@@ -91,14 +90,15 @@ function setIce(client: StreamingClient, streamId: string, state: string) {
   ctx.pc.oniceconnectionstatechange?.();
 }
 
-/** publish + server "start" and publish_started, so a live stream with a peer connection exists. */
-async function publishAndStart(client: StreamingClient, ws: MockWebSocket, streamId: string) {
-  const live = client.publish(streamId);
+/** Data-only publish + server "start" and publish_started: a live session with a peer connection. */
+async function publishAndStart(client: WebRTCClient, ws: MockWebSocket, streamId: string) {
+  const live = client.publish(streamId, { dataOnly: true }).ready();
   await vi.advanceTimersByTimeAsync(0);
   ws.serverSend({ command: 'start', streamId });
   ws.serverSend({ command: 'notification', definition: 'publish_started', streamId });
-  await live;
+  const session = await live;
   await vi.advanceTimersByTimeAsync(0);
+  return session;
 }
 
 describe('auto reconnect', () => {
@@ -195,13 +195,13 @@ describe('auto reconnect', () => {
 
   it('a user stop() resets the backoff', async () => {
     const { client, ws } = await makeClient();
-    await publishAndStart(client, ws, 's1');
+    const session = await publishAndStart(client, ws, 's1');
 
     setIce(client, 's1', 'failed');
     // @ts-ignore private
     expect(client['reconnectAttempts'].get('s1')).toBe(1);
 
-    client.stop('s1');
+    void session.stop();
     // @ts-ignore private
     expect(client['reconnectAttempts'].has('s1')).toBe(false);
     // @ts-ignore private
@@ -270,7 +270,7 @@ describe('websocket reconnect', () => {
     const { client, ws } = await makeClient({ autoReconnect: false });
     ws.drop();
 
-    const pending = client.publish('s1');
+    const pending = client.publish('s1', { dataOnly: true }).ready();
     await vi.advanceTimersByTimeAsync(0);
     expect(MockWebSocket.instances).toHaveLength(2);
     lastWs().open();
@@ -294,7 +294,7 @@ describe('websocket reconnect', () => {
     let state = 'pending';
     client.ready().then(() => (state = 'resolved'), () => (state = 'rejected'));
     // socket is down, reconnect scheduled: this send fails
-    client.toggleVideo('s1', 't1', true);
+    client.registerPushNotificationToken('sub1', 'jwt', 'push-token', 'fcm');
     await vi.advanceTimersByTimeAsync(0);
     expect(state).toBe('pending');
 
@@ -396,7 +396,7 @@ describe('websocket reconnect', () => {
     client.on('reconnected', ({ streamId }) => recovered.push(streamId));
 
     await publishAndStart(client, ws, 'p1');
-    const playing = client.play('v1');
+    const playing = client.play('v1').ready();
     await vi.advanceTimersByTimeAsync(0);
     ws.serverSend({ command: 'takeConfiguration', streamId: 'v1', type: 'offer', sdp: 'v=0' });
     ws.serverSend({ command: 'notification', definition: 'play_started', streamId: 'v1' });
@@ -430,7 +430,7 @@ describe('websocket reconnect', () => {
 
   it('retries a restart that does not reach ICE connected, until the user stops', async () => {
     const { client, ws, sent } = await makeClient();
-    await publishAndStart(client, ws, 's1');
+    const session = await publishAndStart(client, ws, 's1');
     setIce(client, 's1', 'failed');
     // backoff 500 + restart 500: first republish
     await vi.advanceTimersByTimeAsync(1000);
@@ -440,7 +440,7 @@ describe('websocket reconnect', () => {
     await vi.advanceTimersByTimeAsync(3000 + 500);
     expect(cmds(ws, 'publish')).toHaveLength(3);
 
-    client.stop('s1');
+    void session.stop();
     const count = sent.length;
     await vi.advanceTimersByTimeAsync(60_000);
     expect(cmds(ws, 'publish')).toHaveLength(3);
@@ -467,13 +467,60 @@ describe('websocket reconnect', () => {
 
   it('stop() inside the 500ms restart window does not republish', async () => {
     const { client, ws } = await makeClient();
-    await publishAndStart(client, ws, 's1');
+    const session = await publishAndStart(client, ws, 's1');
     setIce(client, 's1', 'failed');
     // backoff elapsed: torn down, restart pending
     await vi.advanceTimersByTimeAsync(500);
-    client.stop('s1');
+    void session.stop();
     await vi.advanceTimersByTimeAsync(60_000);
     expect(cmds(ws, 'publish')).toHaveLength(1);
+  });
+
+  it('session state follows a recovery, and the same session survives a socket reopen', async () => {
+    const { client, ws } = await makeClient();
+    const session = await publishAndStart(client, ws, 's1');
+    setIce(client, 's1', 'connected');
+    expect(session.state).toBe('live');
+
+    // ICE recovery
+    setIce(client, 's1', 'failed');
+    expect(session.state).toBe('reconnecting');
+    await vi.advanceTimersByTimeAsync(1000);
+    ws.serverSend({ command: 'start', streamId: 's1' });
+    await vi.advanceTimersByTimeAsync(0);
+    setIce(client, 's1', 'connected');
+    expect(session.state).toBe('live');
+
+    // socket recovery: the restarted stream is still this session
+    const seen: string[] = [];
+    session.on('reconnected', ({ streamId }) => seen.push(streamId));
+    ws.drop();
+    expect(session.state).toBe('reconnecting');
+    await vi.advanceTimersByTimeAsync(500);
+    lastWs().open();
+    expect(session.state).toBe('reconnecting');
+    await vi.advanceTimersByTimeAsync(1000);
+    lastWs().serverSend({ command: 'start', streamId: 's1' });
+    await vi.advanceTimersByTimeAsync(0);
+    setIce(client, 's1', 'connected');
+    expect(seen).toEqual(['s1']);
+    expect(session.state).toBe('live');
+    // @ts-ignore private
+    expect(client['activeStreams'].get('s1').session).toBe(session);
+
+    void session.stop();
+    expect(session.state).toBe('ended');
+    client.close();
+  });
+
+  it('session state is ended after a server stop frame and after close()', async () => {
+    const { client, ws } = await makeClient();
+    const a = await publishAndStart(client, ws, 'a');
+    const b = await publishAndStart(client, ws, 'b');
+    ws.serverSend({ command: 'stop', streamId: 'a' });
+    expect([a.state, b.state]).toEqual(['ended', 'live']);
+    client.close();
+    expect(b.state).toBe('ended');
   });
 
   it('close() inside the 500ms restart window does not republish', async () => {

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { StreamingClient } from '../src/client/streaming-client.js';
+import { WebRTCClient } from '../src/client/webrtc-client.js';
 
 class MockPC {
   localDescription: any;
@@ -44,11 +44,11 @@ class MockWebSocket {
 describe('candidate queueing', () => {
   it('queues until remote description set then flushes', async () => {
     vi.stubGlobal('WebSocket', MockWebSocket);
-    const adaptor = new StreamingClient({ websocketURL: 'wss://x', isPlayMode: true });
+    const adaptor = new WebRTCClient({ websocketURL: 'wss://x' });
     const ws = MockWebSocket.instances[0];
     ws.open();
 
-    const playing = adaptor.play('q1').catch(() => {});
+    const playing = adaptor.play('q1').ready().catch(() => {});
     await new Promise((r) => setTimeout(r, 0));
 
     // the offer creates the peer; a candidate right behind it arrives before setRemoteDescription settles

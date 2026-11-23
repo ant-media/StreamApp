@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { ConferenceClient } from '../src/client/conference-client.js';
+import { WebRTCClient } from '../src/client/webrtc-client.js';
 
 class MockWebSocket {
   static CONNECTING = 0;
@@ -26,7 +26,7 @@ describe('room and assignments signaling', () => {
   });
 
   it('joinRoom and leaveRoom send expected payloads', async () => {
-    const sdk = new ConferenceClient({ websocketURL: 'ws://x' });
+    const sdk = new WebRTCClient({ websocketURL: 'ws://x' });
     const sent: string[] = [];
     // @ts-expect-error private
     sdk.ws = { send: (m: string) => sent.push(m), close: vi.fn() } as any;
@@ -45,21 +45,23 @@ describe('room and assignments signaling', () => {
 
   it('assignment signals are formatted correctly', async () => {
     global.WebSocket = MockWebSocket as any;
-    const sdk = new ConferenceClient({ websocketURL: 'ws://x', onlyDataChannel: true });
-    const ws = MockWebSocket.instances[0];
+    const sdk = new WebRTCClient({ websocketURL: 'ws://x' });
+    const ws = MockWebSocket.instances[MockWebSocket.instances.length - 1];
     ws.open();
-    await sdk.ready();
-    ws.sent.length = 0; // drop getIceServerConfig
-    await sdk.requestVideoTrackAssignments('main');
-    await sdk.assignVideoTrack('main', 'trackA', true);
-    await sdk.updateVideoTrackAssignments({ streamId: 'main', offset: 10, size: 5 });
-    await sdk.setMaxVideoTrackCount('main', 9);
-    const cmds = ws.sent.map(m => m.command);
-    expect(cmds).toEqual([
-      'getVideoTrackAssignmentsCommand',
-      'assignVideoTrackCommand',
-      'updateVideoTrackAssignmentsCommand',
-      'setMaxVideoTrackCountCommand',
+    const playing = sdk.play('main').ready();
+    await new Promise((r) => setTimeout(r, 0));
+    ws.serverSend({ command: 'notification', definition: 'play_started', streamId: 'main' });
+    const room = await playing;
+    ws.sent.length = 0; // drop getIceServerConfig and play
+    await room.requestVideoTrackAssignments();
+    await room.assignVideoTrack('trackA', true);
+    await room.updateVideoTrackAssignments(10, 5);
+    await room.setMaxVideoTrackCount(9);
+    expect(ws.sent).toEqual([
+      { command: 'getVideoTrackAssignmentsCommand', streamId: 'main' },
+      { command: 'assignVideoTrackCommand', streamId: 'main', videoTrackId: 'trackA', enabled: true },
+      { command: 'updateVideoTrackAssignmentsCommand', streamId: 'main', offset: 10, size: 5 },
+      { command: 'setMaxVideoTrackCountCommand', streamId: 'main', maxTrackCount: 9 },
     ]);
     sdk.close();
   });
