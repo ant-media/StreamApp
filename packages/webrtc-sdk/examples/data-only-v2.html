@@ -252,10 +252,10 @@
           const sdk = await initClient();
           log("Attempting to join as player...");
           try {
-            await sdk.join({ role: "player", streamId: id, timeoutMs: 5000 });
+            await sdk.join({ role: "viewer", streamId: id });
           } catch (e) {
             log("Join as player failed or timed out, attempting as publisher...");
-            await sdk.join({ role: "publisher", streamId: id, timeoutMs: 5000 });
+            await sdk.join({ role: "publisher", streamId: id });
           }
         } catch (e) {
           log("Connection failed: " + (e.message || e));

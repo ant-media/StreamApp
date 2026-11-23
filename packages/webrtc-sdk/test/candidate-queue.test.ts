@@ -48,7 +48,8 @@ describe('candidate queueing', () => {
     const ws = MockWebSocket.instances[0];
     ws.open();
 
-    await adaptor.play('q1');
+    const playing = adaptor.play('q1').catch(() => {});
+    await new Promise((r) => setTimeout(r, 0));
 
     // the offer creates the peer; a candidate right behind it arrives before setRemoteDescription settles
     ws.serverSend({ command: 'takeConfiguration', streamId: 'q1', sdp: 'v=0\n', type: 'offer' });
@@ -59,6 +60,7 @@ describe('candidate queueing', () => {
     const pc: MockPC = (adaptor as any)['peers'].get('q1').pc;
     expect(pc.addCount).toBe(1);
     adaptor.close();
+    await playing;
     vi.unstubAllGlobals();
   });
 });

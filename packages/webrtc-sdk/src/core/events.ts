@@ -1,3 +1,4 @@
+import type { ErrorCode } from "./errors";
 import type { GroupedDevices } from "./types";
 import type { PeerStats } from "./peer-stats";
 
@@ -93,6 +94,11 @@ export interface VideoTrackAssignmentList {
   payload: VideoTrackAssignment[];
 }
 
+/** Delivered over the data channel when the tracks of the played room change. */
+export interface TrackListUpdated {
+  streamId: string;
+}
+
 export interface NewTrackPayload {
   stream: MediaStream;
   track: MediaStreamTrack;
@@ -152,12 +158,12 @@ export interface EventMap {
   data_channel_opened: { streamId: string };
   data_channel_closed: { streamId: string };
   newTrackAvailable: NewTrackPayload;
-  newStreamAvailable: NewTrackPayload;
   devices_updated: GroupedDevices;
   local_tracks_changed: void;
   local_track_paused: { kind: "audio" | "video" };
   local_track_resumed: { kind: "audio" | "video" };
-  error: { error: string; message?: unknown };
+  /** Server error frames arrive as `{ error: definition, message: frame, streamId }`. */
+  error: { error: ErrorCode; message?: unknown; streamId?: string };
 
   // server notifications surfaced as first-class events
   room_information: RoomInformation;
@@ -171,14 +177,7 @@ export interface EventMap {
   subtrack_list: SubtrackList;
   subtrack_count: SubtrackCount;
   video_track_assignments: VideoTrackAssignmentList;
-
-  // transport frames, re-emitted under their own names
-  start: { streamId: string };
-  takeConfiguration: TakeConfigurationPayload;
-  takeCandidate: TakeCandidatePayload;
-  iceServerConfig: IceServerConfigPayload;
-  notification: NotificationPayload;
-  pong: void;
+  track_list_updated: TrackListUpdated;
 
   // dynamic notification channel, e.g. notification:subscriberCount
   [k: `notification:${string}`]: unknown;

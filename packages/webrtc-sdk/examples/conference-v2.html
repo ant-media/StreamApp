@@ -174,10 +174,7 @@
       const playersEl = document.getElementById('players');
       const broadcastingInfo = document.getElementById('broadcastingInfo');
       const roomNameEl = document.getElementById('roomName');
-      const screenRadio = document.getElementById('screen_share_checkbox');
       const cameraRadio = document.getElementById('camera_checkbox');
-      const screenCamRadio = document.getElementById('screen_share_with_camera_checkbox');
-      const browserScreenShareInfo = document.getElementById('browser_screen_share_doesnt_support');
       const optionsPanel = document.querySelector('.options');
 
       const token = getUrlParameter('token') || undefined;
@@ -470,6 +467,11 @@
         }
       }
 
+      // the answer also arrives as broadcast_object, handled below
+      function requestBroadcastObject(streamId) {
+        client.getBroadcastObject(streamId).catch(err => log('getBroadcastObject failed', streamId, err));
+      }
+
       function handleBroadcastObject(obj) {
         const broadcastObject = typeof obj.broadcast === 'string' ? JSON.parse(obj.broadcast) : obj.broadcast;
         if (!broadcastObject) return;
@@ -493,7 +495,7 @@
         // Fetch missing
         list.forEach(id => {
           if (!participants.has(id)) {
-            client.getBroadcastObject(id);
+            requestBroadcastObject(id);
           }
         });
       }
@@ -529,18 +531,7 @@
           case 'CAM_TURNED_ON':
           case 'MIC_MUTED':
           case 'MIC_UNMUTED':
-          case 'TRACK_LIST_UPDATED':
-            client.getBroadcastObject(roomNameEl.value.trim());
-            break;
-          case 'VIDEO_TRACK_ASSIGNMENT_LIST':
-            if (payload.payload) {
-              payload.payload.forEach(item => {
-                var overlay = document.getElementById("overlay-" + item.videoLabel);
-                if (overlay != null) {
-                  overlay.innerHTML = item.videoLabel + "->" + item.trackId;
-                }
-              });
-            }
+            requestBroadcastObject(roomNameEl.value.trim());
             break;
           default:
             log('Notification event', eventType, payload);
@@ -591,13 +582,6 @@
         }
       });
 
-      client.on('browser_screen_share_supported', () => {
-        screenRadio.disabled = false;
-        cameraRadio.disabled = false;
-        screenCamRadio.disabled = false;
-        browserScreenShareInfo.style.display = 'none';
-      });
-
       client.on('publish_started', ({ streamId }) => {
         log('publish started', streamId);
         setJoinEnabled(false);
@@ -609,7 +593,7 @@
         log('play started', streamId);
         if (streamId === roomNameEl.value.trim()) {
           isPlayingRoom = true;
-          client.getBroadcastObject(streamId);
+          requestBroadcastObject(streamId);
         }
       });
 
@@ -669,13 +653,21 @@
 
       client.on('broadcast_object', handleBroadcastObject);
 
-      client.on('notification:videoTrackAssignmentList', handleNotificationEvent);
-      
+      client.on('track_list_updated', () => requestBroadcastObject(roomNameEl.value.trim()));
+
+      client.on('video_track_assignments', ({ payload }) => {
+        payload.forEach(item => {
+          const overlay = document.getElementById('overlay-' + item.videoLabel);
+          if (overlay != null) {
+            overlay.innerHTML = item.videoLabel + '->' + item.trackId;
+          }
+        });
+      });
 
       client.on('ice_connection_state_changed', ({ state, streamId }) => {
         log('ICE state', state, streamId);
         if (state === 'failed' || state === 'closed') {
-          client.getBroadcastObject(roomNameEl.value.trim());
+          requestBroadcastObject(roomNameEl.value.trim());
         }
       });
 
@@ -687,15 +679,8 @@
         log('Reconnection attempt (player)');
       });
 
-      client.on('session_restored', () => {
-        log('Session restored');
-        setJoinEnabled(false);
-        setLeaveEnabled(true);
-        startBroadcastingAnimation();
-      });
-
-      client.on('error', ({ error, message }) => {
-        appendMessage(`Error: ${message || error}`);
+      client.on('error', ({ error, streamId }) => {
+        appendMessage(`Error: ${error}${streamId ? ` (${streamId})` : ''}`);
       });
     </script>
   </body>

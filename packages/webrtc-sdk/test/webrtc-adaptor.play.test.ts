@@ -29,11 +29,13 @@ describe('StreamingClient play flow', () => {
     const sent: any[] = [];
     const adaptor = new StreamingClient({ websocketURL: 'wss://x', isPlayMode: true });
     // @ts-ignore
-    adaptor['ws'] = { send: (t: string) => sent.push(JSON.parse(t)) } as any;
+    adaptor['ws'] = { send: (t: string) => sent.push(JSON.parse(t)), isConnected: () => true } as any;
     // @ts-ignore
     adaptor['handleTransportEvent']('initialized', undefined as any);
 
-    await adaptor.play('v1');
+    // resolves only on play_started, which this test does not send
+    const playing = adaptor.play('v1').catch(() => {});
+    await new Promise((r) => setTimeout(r, 0));
 
     // server sends offer
     // @ts-ignore
@@ -44,5 +46,7 @@ describe('StreamingClient play flow', () => {
     const msg = sent.find((m) => m.command === 'takeConfiguration' && m.type === 'answer');
     expect(msg).toBeTruthy();
     expect(msg.streamId).toBe('v1');
+    adaptor.close();
+    await playing;
   });
 });

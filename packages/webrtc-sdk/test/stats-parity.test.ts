@@ -12,7 +12,6 @@ class MockPC {
       ['out1', { type: 'outbound-rtp', kind: 'video', bytesSent: 5000, packetsSent: 50, frameWidth: 1280, frameHeight: 720, framesEncoded: 100, timestamp: base }],
       ['in1', { type: 'inbound-rtp', kind: 'audio', bytesReceived: 3000, packetsReceived: 30, timestamp: base }],
       ['rin1', { type: 'remote-inbound-rtp', kind: 'video', packetsLost: 2, roundTripTime: 0.06, jitter: 0.003 }],
-      ['trk1', { type: 'track', kind: 'video', frameWidth: 1280, frameHeight: 720, framesDecoded: 90, framesDropped: 3, framesReceived: 95 }],
       ['pair', { type: 'candidate-pair', state: 'succeeded', availableOutgoingBitrate: 4000000, currentRoundTripTime: 0.08 }],
     ]);
   }
@@ -23,8 +22,6 @@ class MockPC {
 describe('stats parity', () => {
   it('collects extended fields similar to v1', async () => {
     const adaptor = new StreamingClient({ websocketURL: 'wss://x', isPlayMode: true });
-    // @ts-ignore
-    adaptor['handleTransportEvent']('initialized', undefined as any);
     // @ts-ignore
     adaptor['peers'].set('s1', { pc: new RTCPeerConnection() as any });
     const ps = await adaptor.getStats('s1');
@@ -40,4 +37,63 @@ describe('stats parity', () => {
   });
 });
 
+/** Client whose peer for s1 returns the given reports, one per getStats() call, then fails. */
+function withReports(...reports: any[][]) {
+  const client = new StreamingClient({ websocketURL: 'wss://x', isPlayMode: true });
+  const getStats = async () => {
+    const report = reports.shift();
+    if (!report) throw new Error('peer closed');
+    return new Map(report.map((r, i) => [String(i), r]));
+  };
+  // @ts-ignore protected
+  client['peers'].set('s1', { pc: { getStats } as any });
+  return client;
+}
 
+describe('getStats', () => {
+  it('reads viewer frame fields from inbound-rtp', async () => {
+    const client = withReports([
+      { type: 'inbound-rtp', kind: 'video', bytesReceived: 10, packetsReceived: 5, frameWidth: 640, frameHeight: 360, framesDecoded: 90, framesDropped: 3, framesReceived: 95, timestamp: 1000 },
+    ]);
+    expect(await client.getStats('s1')).toMatchObject({
+      frameWidth: 640,
+      frameHeight: 360,
+      framesDecoded: 90,
+      framesDropped: 3,
+      framesReceived: 95,
+      videoPacketsReceived: 5,
+    });
+  });
+
+  it('fills the four bitrate fields from consecutive samples, in kbit/s like v1', async () => {
+    const sample = (t: number, sent: number, received: number) => [
+      { type: 'outbound-rtp', kind: 'video', bytesSent: sent, timestamp: t },
+      { type: 'inbound-rtp', kind: 'audio', bytesReceived: received, timestamp: t },
+    ];
+    const client = withReports(sample(1000, 1000, 2000), sample(2000, 126_000, 64_500), sample(3000, 376_000, 64_500));
+    // one sample is only the baseline
+    const first = await client.getStats('s1');
+    expect([first?.currentOutgoingBitrate, first?.averageIncomingBitrate]).toEqual([undefined, undefined]);
+
+    // 125000 B and 62500 B in 1000 ms
+    expect(await client.getStats('s1')).toMatchObject({
+      currentOutgoingBitrate: 1000,
+      averageOutgoingBitrate: 1000,
+      currentIncomingBitrate: 500,
+      averageIncomingBitrate: 500,
+    });
+    // current is against the previous sample, average against the first
+    expect(await client.getStats('s1')).toMatchObject({
+      currentOutgoingBitrate: 2000,
+      averageOutgoingBitrate: 1500,
+      currentIncomingBitrate: 0,
+      averageIncomingBitrate: 250,
+    });
+  });
+
+  it('returns null when getStats fails or there is no peer', async () => {
+    const client = withReports();
+    expect(await client.getStats('s1')).toBeNull();
+    expect(await client.getStats('none')).toBeNull();
+  });
+});

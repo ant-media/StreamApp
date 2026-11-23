@@ -1,12 +1,11 @@
-import { BaseClient, type ActiveStreamInfo } from "./base-client.js";
-
-import type { EventMap } from "../core/events.js";
 import type {
   JoinOptions,
   JoinResult,
   PlaySelectiveOptions,
   StreamingClientOptions,
 } from "../core/types.js";
+
+import { BaseClient } from "./base-client.js";
 
 /**
  * StreamingClient
@@ -33,18 +32,14 @@ export class StreamingClient extends BaseClient {
    */
   static async createSession(
     opts: StreamingClientOptions &
-      Pick<JoinOptions, "role" | "streamId" | "token" | "timeoutMs"> & {
+      Pick<JoinOptions, "role" | "streamId" | "token"> & {
         autoPlay?: boolean;
       }
   ): Promise<{ client: StreamingClient; result: JoinResult }> {
     const client = new StreamingClient(opts);
     await client.ready();
-    const result = await client.join({
-      role: opts.role,
-      streamId: opts.streamId,
-      token: opts.token,
-      timeoutMs: opts.timeoutMs,
-    });
+    const { role, streamId, token } = opts;
+    const result = await client.join({ role, streamId, token });
     if (opts.autoPlay && opts.remoteVideo) {
       try {
         await opts.remoteVideo.play();
@@ -60,46 +55,31 @@ export class StreamingClient extends BaseClient {
   }
 
   /**
-   * Publish a simple single-track stream.
+   * Publish a simple single-track stream; resolves once the server reports it live.
    */
   async publish(streamId: string, token?: string): Promise<void> {
     await this.readyToPublish();
     this.log.info("publish %s", streamId);
-    this.trackActiveStream(streamId, { mode: "publish", token });
-
     const stream = this.media.getLocalStream();
     const hasVideo = this.onlyDataChannel ? false : !!stream && stream.getVideoTracks().length > 0;
     const hasAudio = this.onlyDataChannel ? false : !!stream && stream.getAudioTracks().length > 0;
-
-    this.sendCommand({
-      command: "publish",
-      streamId,
-      token: token ?? "",
-      video: hasVideo,
-      audio: hasAudio,
+    await this.startStream(streamId, {
+      mode: "publish",
+      command: {
+        command: "publish",
+        streamId,
+        token: token ?? "",
+        video: hasVideo,
+        audio: hasAudio,
+      },
     });
   }
 
   /**
-   * Play a simple single-track stream.
+   * Play a simple single-track stream; resolves once the server reports it playing.
    */
-  async play(streamId: string, token?: string): Promise<void> {
-    await this.ready();
-    this.log.info("play %s", streamId);
-    this.trackActiveStream(streamId, { mode: "play", token });
-
-    this.sendCommand({
-      command: "play",
-      streamId,
-      token: token ?? "",
-      room: "",
-      trackList: [],
-      subscriberId: "",
-      subscriberCode: "",
-      viewerInfo: "",
-      role: "",
-      userPublishId: "",
-    });
+  play(streamId: string, token?: string): Promise<void> {
+    return this.playSelective({ streamId, token });
   }
 
   /**
@@ -107,82 +87,32 @@ export class StreamingClient extends BaseClient {
    */
   async playSelective(opts: PlaySelectiveOptions): Promise<void> {
     await this.ready();
-    this.log.info("playSelective %s", opts.streamId);
-    this.trackActiveStream(opts.streamId, { mode: "play", token: opts.token });
-
-    this.sendCommand({
-      command: "play",
-      streamId: opts.streamId,
-      token: opts.token ?? "",
-      room: opts.roomId ?? "",
-      trackList: opts.enableTracks ?? [],
-      subscriberId: opts.subscriberId ?? "",
-      subscriberCode: opts.subscriberCode ?? "",
-      viewerInfo: opts.metaData ?? "",
-      role: opts.role ?? "",
-      userPublishId: "",
-      disableTracksByDefault: opts.disableTracksByDefault ?? false,
+    this.log.info("play %s", opts.streamId);
+    await this.startStream(opts.streamId, {
+      mode: "play",
+      command: {
+        command: "play",
+        streamId: opts.streamId,
+        token: opts.token ?? "",
+        room: opts.roomId ?? "",
+        trackList: opts.enableTracks ?? [],
+        subscriberId: opts.subscriberId ?? "",
+        subscriberCode: opts.subscriberCode ?? "",
+        viewerInfo: opts.metaData ?? "",
+        role: opts.role ?? "",
+        userPublishId: "",
+        disableTracksByDefault: opts.disableTracksByDefault ?? false,
+      },
     });
   }
 
   /**
-   * Stop the active stream and close its peer connection.
-   */
-  override stop(streamId: string): void {
-    super.stop(streamId);
-  }
-
-  /**
-   * Join helper that resolves on ICE connectivity or first track received.
+   * Publish or play by role; resolves once the stream is live.
    */
   async join(options: JoinOptions): Promise<JoinResult> {
-    await this.ready();
-    const timeout = options.timeoutMs ?? 15000;
-
-    return await new Promise<JoinResult>((resolve, reject) => {
-      const to = setTimeout(() => reject(new Error("join_timeout")), timeout);
-
-      const cleanup = () => {
-        clearTimeout(to);
-        this.off("ice_connection_state_changed", onIce);
-        this.off("play_started", onPlayStarted);
-        this.off("publish_started", onPublishStarted);
-        this.off("error", onErr);
-      };
-
-      const onIce = (payload: EventMap["ice_connection_state_changed"]) => {
-        if (
-          payload.streamId === options.streamId &&
-          (payload.state === "connected" || payload.state === "completed")
-        ) {
-          cleanup();
-          resolve({ streamId: options.streamId, state: payload.state });
-        }
-      };
-      const onPlayStarted = (payload: EventMap["play_started"]) => {
-        cleanup();
-        resolve({ streamId: payload.streamId, state: "track_added" });
-      };
-      const onPublishStarted = (payload: EventMap["publish_started"]) => {
-        cleanup();
-        resolve({ streamId: payload.streamId, state: "track_added" });
-      };
-      const onErr = (_payload: EventMap["error"]) => {
-        cleanup();
-        reject(new Error("join_failed"));
-      };
-
-      this.on("ice_connection_state_changed", onIce);
-      this.on("play_started", onPlayStarted);
-      this.on("publish_started", onPublishStarted);
-      this.on("error", onErr);
-
-      if (options.role === "publisher") {
-        void this.publish(options.streamId, options.token).catch(onErr);
-      } else {
-        void this.play(options.streamId, options.token).catch(onErr);
-      }
-    });
+    if (options.role === "publisher") await this.publish(options.streamId, options.token);
+    else await this.play(options.streamId, options.token);
+    return { streamId: options.streamId, state: "track_added" };
   }
 
   /**
@@ -252,38 +182,6 @@ export class StreamingClient extends BaseClient {
    */
   toggleAudio(streamId: string, trackId: string, enabled: boolean): void {
     this.sendCommand({ command: "toggleAudio", streamId, trackId, enabled });
-  }
-
-  /**
-   * Request stream info for a specific stream.
-   */
-  async getStreamInfo(streamId: string): Promise<void> {
-    await this.ready();
-    this.sendCommand({ command: "getStreamInfo", streamId });
-  }
-
-  /**
-   * Request broadcast object for a stream.
-   */
-  async getBroadcastObject(streamId: string): Promise<void> {
-    await this.ready();
-    this.sendCommand({ command: "getBroadcastObject", streamId });
-  }
-
-  /**
-   * Request subscriber count for a stream.
-   */
-  async getSubscriberCount(streamId: string): Promise<void> {
-    await this.ready();
-    this.sendCommand({ command: "getSubscriberCount", streamId });
-  }
-
-  /**
-   * Request paginated subscriber list for a stream.
-   */
-  async getSubscriberList(streamId: string, offset = 0, size = 50): Promise<void> {
-    await this.ready();
-    this.sendCommand({ command: "getSubscribers", streamId, offset, size });
   }
 
   /**
@@ -362,16 +260,4 @@ export class StreamingClient extends BaseClient {
   updateStreamMetaData(streamId: string, metaData: unknown): void {
     this.sendCommand({ command: "updateStreamMetaData", streamId, metaData });
   }
-
-  /** @internal */
-  protected override restartStream(streamId: string, info: ActiveStreamInfo): void {
-    if (info.mode === "publish") {
-      this.log.info("Re-publish attempt for %s", streamId);
-      void this.publish(streamId, info.token).catch(e => this.log.warn("republish failed", e));
-    } else {
-      this.log.info("Re-play attempt for %s", streamId);
-      void this.play(streamId, info.token).catch(e => this.log.warn("replay failed", e));
-    }
-  }
 }
-

@@ -1,5 +1,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { StreamingClient } from '../src/client/streaming-client.js';
+import { ConferenceClient } from '../src/client/conference-client.js';
+import { SDKError } from '../src/core/errors.js';
 
 if (typeof (global as any).MediaStream === 'undefined') {
   (global as any).MediaStream = class {} as any;
@@ -43,87 +45,213 @@ class MockWebSocket {
 }
 
 /** Client over the mocked socket, opened. */
-function openClient(opts: Record<string, unknown>) {
+function openClient<C extends typeof StreamingClient | typeof ConferenceClient = typeof StreamingClient>(
+  opts: Record<string, unknown>,
+  Client: C = StreamingClient as C
+) {
   vi.stubGlobal('WebSocket', MockWebSocket);
-  const client = new StreamingClient({ websocketURL: 'wss://x', ...opts });
+  const client = new Client({ websocketURL: 'wss://x', ...opts }) as InstanceType<C>;
   const ws = MockWebSocket.instances[MockWebSocket.instances.length - 1];
   ws.open();
   return { client, ws };
 }
 
-describe('server notifications are the only source of started/finished', () => {
-  it('publish_started fires exactly once, and only from a server notification', async () => {
-    const sent: any[] = [];
-    const adaptor = new StreamingClient({ websocketURL: 'wss://x', onlyDataChannel: true });
-    // @ts-ignore
-    adaptor['ws'] = { send: (t: string) => sent.push(JSON.parse(t)) } as any;
-    // @ts-ignore
-    adaptor['handleTransportEvent']('initialized', undefined as any);
+const tick = () => new Promise((r) => setTimeout(r, 0));
 
+/** Data-only publisher whose stream s1 is live, recording publish_finished. */
+async function livePublisher() {
+  const { client, ws } = openClient({ onlyDataChannel: true });
+  const live = client.publish('s1');
+  await tick();
+  ws.serverSend({ command: 'notification', definition: 'publish_started', streamId: 's1' });
+  await live;
+  const finished: string[] = [];
+  client.on('publish_finished', ({ streamId }) => finished.push(streamId));
+  return { client, ws, finished };
+}
+
+describe('server notifications are the only source of started/finished', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('publish_started fires exactly once, and only from a server notification', async () => {
+    const { client: adaptor, ws } = openClient({ onlyDataChannel: true });
     const started: string[] = [];
     adaptor.on('publish_started', ({ streamId }) => started.push(streamId));
 
-    await adaptor.publish('s1');
+    const live = adaptor.publish('s1');
+    await tick();
     // the local offer used to emit publish_started here; it must not
-    // @ts-ignore
-    adaptor['handleTransportEvent']('start', { streamId: 's1' } as any);
-    await new Promise((r) => setTimeout(r, 0));
-    expect(sent.find((m) => m.command === 'takeConfiguration')).toBeTruthy();
+    ws.serverSend({ command: 'start', streamId: 's1' });
+    await tick();
+    expect(ws.sent.find((m) => m.command === 'takeConfiguration')).toBeTruthy();
     expect(started).toEqual([]);
 
-    // @ts-ignore
-    adaptor['handleTransportEvent']('notification', { definition: 'publish_started', streamId: 's1' } as any);
+    ws.serverSend({ command: 'notification', definition: 'publish_started', streamId: 's1' });
+    await live;
     expect(started).toEqual(['s1']);
+    adaptor.close();
   });
 
   it('play_started is not emitted when answering the server offer', async () => {
-    const adaptor = new StreamingClient({ websocketURL: 'wss://x', isPlayMode: true });
-    // @ts-ignore
-    adaptor['ws'] = { send: vi.fn() } as any;
-    // @ts-ignore
-    adaptor['handleTransportEvent']('initialized', undefined as any);
-
+    const { client: adaptor, ws } = openClient({ isPlayMode: true });
     const started: string[] = [];
     adaptor.on('play_started', ({ streamId }) => started.push(streamId));
 
-    await adaptor.play('v1');
-    // @ts-ignore
-    adaptor['handleTransportEvent']('takeConfiguration', { streamId: 'v1', sdp: 'v=0\n', type: 'offer' } as any);
-    await new Promise((r) => setTimeout(r, 0));
+    const live = adaptor.play('v1');
+    await tick();
+    ws.serverSend({ command: 'takeConfiguration', streamId: 'v1', sdp: 'v=0\n', type: 'offer' });
+    await tick();
+    expect(ws.sent.find((m) => m.type === 'answer')).toBeTruthy();
     expect(started).toEqual([]);
 
-    // @ts-ignore
-    adaptor['handleTransportEvent']('notification', { definition: 'play_started', streamId: 'v1' } as any);
+    ws.serverSend({ command: 'notification', definition: 'play_started', streamId: 'v1' });
+    await live;
     expect(started).toEqual(['v1']);
+    adaptor.close();
+  });
+});
+
+describe('stop()', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
   });
 
-  it('stop() emits publish_finished once, swallowing the server duplicate', async () => {
-    const adaptor = new StreamingClient({ websocketURL: 'wss://x', onlyDataChannel: true });
-    // @ts-ignore
-    adaptor['ws'] = { send: vi.fn() } as any;
-    // @ts-ignore
-    adaptor['handleTransportEvent']('initialized', undefined as any);
+  it('resolves on the server publish_finished, which is emitted once, and leaves no timer', async () => {
+    const { client, ws, finished } = await livePublisher();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    let resolved = false;
+    const stopped = Promise.resolve(client.stop('s1')).then(() => (resolved = true));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ws.sent.filter((m) => m.command === 'stop')).toEqual([{ command: 'stop', streamId: 's1' }]);
+    expect(finished).toEqual([]);
+    expect(resolved).toBe(false);
 
-    const finished: string[] = [];
-    adaptor.on('publish_finished', ({ streamId }) => finished.push(streamId));
-
-    await adaptor.publish('s1');
-    // @ts-ignore
-    adaptor['handleTransportEvent']('start', { streamId: 's1' } as any);
-    await new Promise((r) => setTimeout(r, 0));
-
-    adaptor.stop('s1');
+    ws.serverSend({ command: 'notification', definition: 'publish_finished', streamId: 's1' });
+    await stopped;
     expect(finished).toEqual(['s1']);
-
-    // the server's own publish_finished for the same stream must not double-fire
-    // @ts-ignore
-    adaptor['handleTransportEvent']('notification', { definition: 'publish_finished', streamId: 's1' } as any);
-    expect(finished).toEqual(['s1']);
-
-    // an unrelated later finish still gets through
-    // @ts-ignore
-    adaptor['handleTransportEvent']('notification', { definition: 'publish_finished', streamId: 's2' } as any);
+    // no dedupe window: nothing hides a later notification
+    expect(vi.getTimerCount()).toBe(0);
+    ws.serverSend({ command: 'notification', definition: 'publish_finished', streamId: 's2' });
     expect(finished).toEqual(['s1', 's2']);
+    client.close();
+    expect(finished).toEqual(['s1', 's2']);
+  });
+
+  it('resolves at once for an id this client does not know, sending and emitting nothing', async () => {
+    const { client, ws } = openClient({ onlyDataChannel: true });
+    const finished = vi.fn();
+    client.on('publish_finished', finished);
+    client.on('play_finished', finished);
+    let resolved = false;
+    void Promise.resolve(client.stop('ghost')).then(() => (resolved = true));
+    await tick();
+    expect(resolved).toBe(true);
+    expect(ws.sent.filter((m) => m.command === 'stop')).toEqual([]);
+    expect(finished).not.toHaveBeenCalled();
+    client.close();
+    expect(finished).not.toHaveBeenCalled();
+  });
+
+  it('emits locally and resolves at once when the socket is down', async () => {
+    const { client, ws, finished } = await livePublisher();
+    ws.close();
+    const before = ws.sent.length;
+    await client.stop('s1');
+    expect(finished).toEqual(['s1']);
+    expect(ws.sent).toHaveLength(before);
+    client.close();
+  });
+
+  it('resolves after its timeout when the server stays silent, emitting locally once', async () => {
+    const { client, finished } = await livePublisher();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    let resolved = false;
+    void Promise.resolve(client.stop('s1')).then(() => (resolved = true));
+    await vi.advanceTimersByTimeAsync(2999);
+    expect(finished).toEqual([]);
+    expect(resolved).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(resolved).toBe(true);
+    expect(finished).toEqual(['s1']);
+    expect(vi.getTimerCount()).toBe(0);
+    client.close();
+    expect(finished).toEqual(['s1']);
+  });
+});
+
+describe('server error frames', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('reach the app as { error: definition, message: frame, streamId }', () => {
+    const { client, ws } = openClient({ isPlayMode: true });
+    const errors: unknown[] = [];
+    client.on('error', (e) => errors.push(e));
+    const frame = { command: 'error', definition: 'no_stream_exist', streamId: 's1' };
+    ws.serverSend(frame);
+    expect(errors).toEqual([{ error: 'no_stream_exist', message: frame, streamId: 's1' }]);
+    client.close();
+  });
+});
+
+describe('queries resolve with the server response', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  // response shapes as WebSocketEnterpriseHandler sends them
+  const queries: Array<[string, (c: ConferenceClient) => Promise<unknown>, Record<string, unknown>]> = [
+    ['stream_information', (c) => c.getStreamInfo('s1'), { command: 'streamInformation', streamId: 's1', streamInfo: [] }],
+    ['broadcast_object', (c) => c.getBroadcastObject('s1'), { command: 'notification', definition: 'broadcastObject', streamId: 's1', broadcast: '{}' }],
+    ['subscriber_count', (c) => c.getSubscriberCount('s1'), { command: 'notification', definition: 'subscriberCount', streamId: 's1', count: 3 }],
+    ['subscriber_list', (c) => c.getSubscriberList('s1'), { command: 'notification', definition: 'subscriberList', streamId: 's1', subscriberList: [] }],
+    ['track_list', (c) => c.getTracks('s1'), { command: 'trackList', streamId: 's1', trackList: ['t1'] }],
+    ['subtrack_list', (c) => c.getSubtracks('s1'), { command: 'notification', definition: 'subtrackList', streamId: 's1', subtrackList: [] }],
+    ['subtrack_count', (c) => c.getSubtrackCount('s1'), { command: 'notification', definition: 'subtrackCount', mainTrack: 's1', count: 2 }],
+    ['room_information', (c) => c.getRoomInfo('r1'), { command: 'roomInformation', room: 'r1', streams: [], streamList: [] }],
+  ];
+
+  it('each query resolves with its response, and its event still fires', async () => {
+    const { client, ws } = openClient({ isPlayMode: true }, ConferenceClient);
+    for (const [event, query, response] of queries) {
+      const seen = vi.fn();
+      client.on(event as 'track_list', seen);
+      const pending = query(client);
+      await tick();
+      // an answer about another stream does not settle it
+      ws.serverSend({ ...response, streamId: 'other', mainTrack: 'other', room: 'other' });
+      ws.serverSend(response);
+      expect(await pending, event).toEqual(response);
+      expect(seen, event).toHaveBeenLastCalledWith(response);
+    }
+    client.close();
+  });
+
+  it('a server error for that stream rejects the query, so does the timeout', async () => {
+    const { client, ws } = openClient({ isPlayMode: true }, ConferenceClient);
+    const info = client.getStreamInfo('s1').catch((e: unknown) => e);
+    await tick();
+    ws.serverSend({ command: 'error', definition: 'no_stream_exist', streamId: 's1' });
+    const failed = await info;
+    expect(failed).toBeInstanceOf(SDKError);
+    expect(failed).toMatchObject({ code: 'no_stream_exist' });
+
+    // room errors name the room, not a stream
+    const room = client.getRoomInfo('r1').catch((e: unknown) => e);
+    await tick();
+    ws.serverSend({ command: 'error', definition: 'no_active_streams_in_room', room: 'r1' });
+    expect(await room).toMatchObject({ code: 'no_active_streams_in_room' });
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const count = client.getSubscriberCount('s1').catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(await count).toMatchObject({ code: 'timeout' });
+    client.close();
   });
 });
 

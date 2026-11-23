@@ -1,4 +1,3 @@
-import type { EventMap } from "../core/events.js";
 import type {
   ConferenceClientOptions,
   ConferencePlayOptions,
@@ -10,7 +9,7 @@ import type {
   UpdateVideoTrackAssignmentsOptions,
 } from "../core/types.js";
 
-import { BaseClient, type ActiveStreamInfo } from "./base-client.js";
+import { BaseClient } from "./base-client.js";
 
 /**
  * ConferenceClient
@@ -26,9 +25,6 @@ import { BaseClient, type ActiveStreamInfo } from "./base-client.js";
  * 3. Listen to `newTrackAvailable` events to attach incoming tracks to media elements.
  */
 export class ConferenceClient extends BaseClient {
-  private currentRoom?: string;
-  private currentPublishId?: string;
-
   static register(initMethod: (sdk: ConferenceClient) => void): void {
     BaseClient.register(initMethod as (sdk: BaseClient) => void);
   }
@@ -46,74 +42,56 @@ export class ConferenceClient extends BaseClient {
   }
 
   /**
-   * Publish a participant stream as a subtrack of the given room.
+   * Publish a participant stream as a subtrack of the given room; resolves once it is live.
    * @param opts Options including `streamId` (your publish id) and `roomId` (main track id).
    *             `metaData` may include user state (e.g., camera/mic status) as JSON.
    */
   async publish(opts: ConferencePublishOptions): Promise<void> {
     await this.readyToPublish();
-    this.trackActiveStream(opts.streamId, {
-      mode: "publish",
-      token: opts.token,
-      roomId: opts.roomId,
-      streamName: opts.streamName,
-      metaData: opts.metaData,
-      role: opts.role,
-      subscriberId: opts.subscriberId,
-      subscriberCode: opts.subscriberCode,
-    });
-    this.currentPublishId = opts.streamId;
-    this.currentRoom = opts.roomId;
     const stream = this.media.getLocalStream();
     const hasVideo = this.onlyDataChannel ? false : !!stream && stream.getVideoTracks().length > 0;
     const hasAudio = this.onlyDataChannel ? false : !!stream && stream.getAudioTracks().length > 0;
-    this.sendCommand({
-      command: "publish",
-      streamId: opts.streamId,
-      token: opts.token ?? "",
-      mainTrack: opts.roomId,
-      streamName: opts.streamName ?? "",
-      metaData: opts.metaData ?? "",
-      role: opts.role ?? "",
-      subscriberId: opts.subscriberId ?? "",
-      subscriberCode: opts.subscriberCode ?? "",
-      video: hasVideo,
-      audio: hasAudio,
+    await this.startStream(opts.streamId, {
+      mode: "publish",
+      command: {
+        command: "publish",
+        streamId: opts.streamId,
+        token: opts.token ?? "",
+        mainTrack: opts.roomId,
+        streamName: opts.streamName ?? "",
+        metaData: opts.metaData ?? "",
+        role: opts.role ?? "",
+        subscriberId: opts.subscriberId ?? "",
+        subscriberCode: opts.subscriberCode ?? "",
+        video: hasVideo,
+        audio: hasAudio,
+      },
     });
   }
 
   /**
-   * Play a room (main track). Server responds with an SDP offer containing the enabled subtracks.
-   * The client answers and emits `newTrackAvailable` for each incoming media track.
+   * Play a room (main track); resolves once the server reports it playing. The server sends an
+   * SDP offer with the enabled subtracks; each incoming media track emits `newTrackAvailable`.
    * @param opts Options including `streamId` (room id to use on the PC) and `roomId` (room).
    */
   async play(opts: ConferencePlayOptions): Promise<void> {
     await this.ready();
-    this.trackActiveStream(opts.streamId, {
+    await this.startStream(opts.streamId, {
       mode: "play",
-      token: opts.token,
-      roomId: opts.roomId,
-      enableTracks: opts.enableTracks,
-      userPublishId: opts.userPublishId,
-      role: opts.role,
-      subscriberId: opts.subscriberId,
-      subscriberCode: opts.subscriberCode,
-      disableTracksByDefault: opts.disableTracksByDefault,
-    });
-    if (opts.roomId) this.currentRoom = opts.roomId;
-    this.sendCommand({
-      command: "play",
-      streamId: opts.streamId,
-      token: opts.token ?? "",
-      room: opts.roomId ?? "",
-      trackList: opts.enableTracks ?? [],
-      subscriberId: opts.subscriberId ?? "",
-      subscriberCode: opts.subscriberCode ?? "",
-      viewerInfo: opts.metaData ?? "",
-      role: opts.role ?? "",
-      subscriberName: opts.subscriberName ?? "",
-      userPublishId: opts.userPublishId ?? "",
-      disableTracksByDefault: opts.disableTracksByDefault ?? false,
+      command: {
+        command: "play",
+        streamId: opts.streamId,
+        token: opts.token ?? "",
+        room: opts.roomId ?? "",
+        trackList: opts.enableTracks ?? [],
+        subscriberId: opts.subscriberId ?? "",
+        subscriberCode: opts.subscriberCode ?? "",
+        viewerInfo: opts.metaData ?? "",
+        role: opts.role ?? "",
+        subscriberName: opts.subscriberName ?? "",
+        userPublishId: opts.userPublishId ?? "",
+        disableTracksByDefault: opts.disableTracksByDefault ?? false,
+      },
     });
   }
 
@@ -121,86 +99,18 @@ export class ConferenceClient extends BaseClient {
    * Start a selective play session with optional `enableTracks` and `disableTracksByDefault`.
    * This is useful for rendering a subset of participants.
    */
-  async playSelective(opts: PlaySelectiveOptions): Promise<void> {
-    await this.ready();
-    this.trackActiveStream(opts.streamId, {
-      mode: "play",
-      token: opts.token,
-      roomId: opts.roomId ?? opts.streamId,
-    });
-    this.sendCommand({
-      command: "play",
-      streamId: opts.streamId,
-      token: opts.token ?? "",
-      room: opts.roomId ?? "",
-      trackList: opts.enableTracks ?? [],
-      subscriberId: opts.subscriberId ?? "",
-      subscriberCode: opts.subscriberCode ?? "",
-      viewerInfo: opts.metaData ?? "",
-      role: opts.role ?? "",
-      userPublishId: "",
-      disableTracksByDefault: opts.disableTracksByDefault ?? false,
-    });
+  playSelective(opts: PlaySelectiveOptions): Promise<void> {
+    return this.play(opts);
   }
 
   /**
-   * Join helper that resolves when ICE is `connected/completed` or the first media track arrives.
-   * Publishes or plays depending on `options.role`.
+   * Publish or play by role; resolves once the stream is live.
    */
   async join(options: JoinOptions): Promise<JoinResult> {
-    await this.ready();
-    const timeout = options.timeoutMs ?? 20000;
-    return await new Promise<JoinResult>((resolve, reject) => {
-      const to = setTimeout(() => reject(new Error("join_timeout")), timeout);
-      const cleanup = () => {
-        clearTimeout(to);
-        this.off("ice_connection_state_changed", onIce);
-        this.off("play_started", onPlayStarted);
-        this.off("publish_started", onPublishStarted);
-        this.off("error", onError);
-      };
-      const onIce = (payload: EventMap["ice_connection_state_changed"]) => {
-        if (
-          payload.streamId === options.streamId &&
-          (payload.state === "connected" || payload.state === "completed")
-        ) {
-          cleanup();
-          resolve({
-            streamId: options.streamId,
-            state: payload.state as "connected" | "completed",
-          });
-        }
-      };
-      const onPlayStarted = (payload: EventMap["play_started"]) => {
-        cleanup();
-        resolve({ streamId: payload.streamId, state: "track_added" });
-      };
-      const onPublishStarted = (payload: EventMap["publish_started"]) => {
-        cleanup();
-        resolve({ streamId: payload.streamId, state: "track_added" });
-      };
-      const onError = () => {
-        cleanup();
-        reject(new Error("join_failed"));
-      };
-      this.on("ice_connection_state_changed", onIce);
-      this.on("play_started", onPlayStarted);
-      this.on("publish_started", onPublishStarted);
-      this.on("error", onError);
-      if (options.role === "publisher") {
-        void this.publish({
-          streamId: options.streamId,
-          roomId: options.roomId ?? "",
-          token: options.token,
-        }).catch(onError);
-      } else {
-        void this.play({
-          streamId: options.streamId,
-          roomId: options.roomId,
-          token: options.token,
-        }).catch(onError);
-      }
-    });
+    const { streamId, roomId, token } = options;
+    if (options.role === "publisher") await this.publish({ streamId, roomId: roomId ?? "", token });
+    else await this.play({ streamId, roomId, token });
+    return { streamId, state: "track_added" };
   }
 
   /**
@@ -240,30 +150,6 @@ export class ConferenceClient extends BaseClient {
   async enableTrack(mainTrackId: string, trackId: string, enabled: boolean): Promise<void> {
     await this.ready();
     this.sendCommand({ command: "enableTrack", streamId: mainTrackId, trackId, enabled });
-  }
-
-  /**
-   * Request list of track ids under a main track.
-   */
-  async getTracks(streamId: string, token = ""): Promise<void> {
-    await this.ready();
-    this.sendCommand({ command: "getTrackList", streamId, token });
-  }
-
-  /**
-   * Request paginated subtracks for a given main track, optionally filtered by `role`.
-   */
-  async getSubtracks(streamId: string, role = "", offset = 0, size = 50): Promise<void> {
-    await this.ready();
-    this.sendCommand({ command: "getSubtracks", streamId, role, offset, size });
-  }
-
-  /**
-   * Request subtrack count for a main track, filterable by role and status.
-   */
-  async getSubtrackCount(streamId: string, role = "", status = ""): Promise<void> {
-    await this.ready();
-    this.sendCommand({ command: "getSubtracksCount", streamId, role, status });
   }
 
   /**
@@ -327,46 +213,6 @@ export class ConferenceClient extends BaseClient {
    */
   toggleAudio(streamId: string, trackId: string, enabled: boolean): void {
     this.sendCommand({ command: "toggleAudio", streamId, trackId, enabled });
-  }
-
-  /**
-   * Request legacy room information (ids and names of streams in the room).
-   */
-  async getRoomInfo(roomId: string, streamId = ""): Promise<void> {
-    await this.ready();
-    this.sendCommand({ command: "getRoomInfo", room: roomId, streamId });
-  }
-
-  /**
-   * Request stream information for a specific stream.
-   */
-  async getStreamInfo(streamId: string): Promise<void> {
-    await this.ready();
-    this.sendCommand({ command: "getStreamInfo", streamId });
-  }
-
-  /**
-   * Request broadcast object for a main track or subtrack (includes metadata and relations).
-   */
-  async getBroadcastObject(streamId: string): Promise<void> {
-    await this.ready();
-    this.sendCommand({ command: "getBroadcastObject", streamId });
-  }
-
-  /**
-   * Request subscriber count for a stream.
-   */
-  async getSubscriberCount(streamId: string): Promise<void> {
-    await this.ready();
-    this.sendCommand({ command: "getSubscriberCount", streamId });
-  }
-
-  /**
-   * Request paginated subscriber list for a stream.
-   */
-  async getSubscriberList(streamId: string, offset = 0, size = 50): Promise<void> {
-    await this.ready();
-    this.sendCommand({ command: "getSubscribers", streamId, offset, size });
   }
 
   /**
@@ -435,34 +281,5 @@ export class ConferenceClient extends BaseClient {
    */
   updateStreamMetaData(streamId: string, metaData: unknown): void {
     this.sendCommand({ command: "updateStreamMetaData", streamId, metaData });
-  }
-
-  protected override restartStream(streamId: string, info: ActiveStreamInfo): void {
-    if (info.mode === "publish") {
-      this.log.info("Re-publish attempt for %s", streamId);
-      void this.publish({
-        streamId,
-        roomId: info.roomId ?? this.currentRoom ?? "",
-        token: info.token,
-        streamName: info.streamName,
-        metaData: info.metaData,
-        role: info.role,
-        subscriberId: info.subscriberId,
-        subscriberCode: info.subscriberCode,
-      }).catch(e => this.log.warn("republish failed", e));
-    } else {
-      this.log.info("Re-play attempt for %s", streamId);
-      void this.play({
-        streamId,
-        roomId: info.roomId ?? this.currentRoom,
-        token: info.token,
-        enableTracks: info.enableTracks,
-        subscriberId: info.subscriberId,
-        subscriberCode: info.subscriberCode,
-        role: info.role,
-        disableTracksByDefault: info.disableTracksByDefault,
-        userPublishId: info.userPublishId,
-      }).catch(e => this.log.warn("replay failed", e));
-    }
   }
 }

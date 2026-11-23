@@ -446,7 +446,7 @@
 			log('play started ' + o.streamId);
 			startBtn.disabled = true;
 			stopBtn.disabled = false;
-			adaptor.getStreamInfo(currentId);
+			adaptor.getStreamInfo(currentId).catch((e) => log('getStreamInfo failed: ' + e.code));
 			adaptor.enableStats(currentId, 1000);
 			frameTimestamps = [];
 			lastFrameDecodedCount = 0;
@@ -515,7 +515,7 @@
 			}
 		});
 
-		adaptor.on('streamInformation', (obj) => {
+		adaptor.on('stream_information', (obj) => {
 			var streamResolutions = new Array();
 			obj.streamInfo.forEach(function(entry) {
 				if(!streamResolutions.includes(entry.streamHeight)){
@@ -577,7 +577,8 @@
 				$("#jitter_container").hide();
 			}
 
-			$("#audio_level").text(ps.audioLevel.toPrecision(3));
+			// PeerStats has no audioLevel; the row stays hidden
+			$("#audio_level").text(ps.audioLevel?.toPrecision(3));
 			if (ps.audioLevel > -1) {
 				$("#audio_level_container").show();
 			}
@@ -669,7 +670,7 @@
 				+ " audio level: " + ps.audioLevel);
 		});
 
-		adaptor.on('bitrateMeasurement', (obj) => {
+		adaptor.on('notification:bitrateMeasurement', (obj) => {
 			console.debug(obj);
 			if(obj.audioBitrate+obj.videoBitrate > obj.targetBitrate) {
 				startAnimation();
@@ -677,7 +678,7 @@
 			$("#video_bit_rate").text(parseInt(obj.audioBitrate) + parseInt(obj.videoBitrate));
 		});
 
-		adaptor.on('resolutionChangeInfo', (obj) => {
+		adaptor.on('notification:resolutionChangeInfo', (obj) => {
 			console.log("Resolution is changed to "+obj.streamHeight);
 			let getVideo = document.getElementById("remote");
 			let overlay = document.getElementById('video-overlay');
@@ -686,7 +687,7 @@
 			setTimeout(function(){ getVideo.play();overlay.style.display = "none";}, 2000);
 		});
 
-		adaptor.on('error', (error, message) => {
+		adaptor.on('error', ({ error, message }) => {
 			$('video').notify("Warning: " + errorHandler(error, message), {
 				autoHideDelay:5000,
 				className:'error',
@@ -712,7 +713,6 @@
 					role: 'viewer',
 					streamId: currentId,
 					token: tokenEl.value.trim() || token || undefined,
-					timeoutMs: 20000,
 					subscriberId,
 					subscriberCode,
 					metaData

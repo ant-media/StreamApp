@@ -91,10 +91,13 @@ function setIce(client: StreamingClient, streamId: string, state: string) {
   ctx.pc.oniceconnectionstatechange?.();
 }
 
-/** publish + server "start" so a peer connection exists. */
+/** publish + server "start" and publish_started, so a live stream with a peer connection exists. */
 async function publishAndStart(client: StreamingClient, ws: MockWebSocket, streamId: string) {
-  await client.publish(streamId);
+  const live = client.publish(streamId);
+  await vi.advanceTimersByTimeAsync(0);
   ws.serverSend({ command: 'start', streamId });
+  ws.serverSend({ command: 'notification', definition: 'publish_started', streamId });
+  await live;
   await vi.advanceTimersByTimeAsync(0);
 }
 
@@ -271,6 +274,8 @@ describe('websocket reconnect', () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(MockWebSocket.instances).toHaveLength(2);
     lastWs().open();
+    await vi.advanceTimersByTimeAsync(0);
+    lastWs().serverSend({ command: 'notification', definition: 'publish_started', streamId: 's1' });
     await pending;
     expect(cmds(lastWs(), 'publish')).toHaveLength(1);
 
@@ -297,6 +302,39 @@ describe('websocket reconnect', () => {
     lastWs().open();
     await vi.advanceTimersByTimeAsync(0);
     expect(state).toBe('resolved');
+    client.close();
+  });
+
+  it('a failed send reports only the command name, and does not touch the closed socket', async () => {
+    const { client, ws } = await makeClient();
+    const errors: unknown[] = [];
+    client.on('error', (e) => errors.push(e));
+    ws.drop();
+    const before = ws.sent.length;
+
+    client.registerPushNotificationToken('sub1', 'secret-jwt', 'push-token', 'fcm');
+    expect(errors).toEqual([
+      { error: 'WebSocketNotConnected', message: { command: 'registerPushNotificationToken' } },
+    ]);
+    expect(JSON.stringify(errors)).not.toContain('secret-jwt');
+    expect(ws.sent).toHaveLength(before);
+    client.close();
+  });
+
+  it('a recovery restart creates no pending start: a silent or failing server does not end the stream', async () => {
+    const { client, ws } = await makeClient();
+    await publishAndStart(client, ws, 's1');
+    setIce(client, 's1', 'failed');
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(cmds(ws, 'publish')).toHaveLength(2);
+
+    // a pending start would reject here and tear the stream down
+    ws.serverSend({ command: 'error', definition: 'already_publishing', streamId: 's1' });
+    // ...or time out after 15 s and stop the watchdog
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(cmds(ws, 'publish').length).toBeGreaterThan(3);
+    // @ts-ignore private
+    expect(client['activeStreams'].has('s1')).toBe(true);
     client.close();
   });
 
@@ -358,8 +396,11 @@ describe('websocket reconnect', () => {
     client.on('reconnected', ({ streamId }) => recovered.push(streamId));
 
     await publishAndStart(client, ws, 'p1');
-    await client.play('v1');
+    const playing = client.play('v1');
+    await vi.advanceTimersByTimeAsync(0);
     ws.serverSend({ command: 'takeConfiguration', streamId: 'v1', type: 'offer', sdp: 'v=0' });
+    ws.serverSend({ command: 'notification', definition: 'play_started', streamId: 'v1' });
+    await playing;
     await vi.advanceTimersByTimeAsync(0);
     setIce(client, 'p1', 'connected');
     setIce(client, 'v1', 'connected');

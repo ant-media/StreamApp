@@ -47,13 +47,15 @@ describe('StreamingClient publish flow', () => {
     const sent: any[] = [];
     const adaptor = new StreamingClient({ websocketURL: 'wss://x', isPlayMode: false, mediaConstraints: { video: false, audio: false } });
     // @ts-ignore access private
-    adaptor['ws'] = { send: (t: string) => sent.push(JSON.parse(t)) } as any;
+    adaptor['ws'] = { send: (t: string) => sent.push(JSON.parse(t)), isConnected: () => true } as any;
 
     // Simulate initialized
     // @ts-ignore
     adaptor['handleTransportEvent']('initialized', undefined as any);
 
-    await adaptor.publish('s1');
+    // resolves only on publish_started, which this test does not send
+    const publishing = adaptor.publish('s1').catch(() => {});
+    await new Promise((r) => setTimeout(r, 0));
     // find first publish ignoring the initial getIceServerConfig
     const firstPublish = sent.find((m) => m.command === 'publish');
     expect(firstPublish).toBeTruthy();
@@ -71,5 +73,7 @@ describe('StreamingClient publish flow', () => {
     expect(msg).toBeTruthy();
     expect(msg.streamId).toBe('s1');
     expect(msg.type).toBe('offer');
+    adaptor.close();
+    await publishing;
   });
 });

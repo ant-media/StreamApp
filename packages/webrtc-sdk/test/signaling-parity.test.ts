@@ -44,15 +44,19 @@ describe('signaling parity sends correct commands', () => {
 
     sdk.toggleVideo('s1', 't1', true);
     sdk.toggleAudio('s1', 't1', false);
-    await sdk.getStreamInfo('s1');
-    await sdk.getBroadcastObject('s1');
-    await sdk.getRoomInfo('roomA', 's1');
-    await sdk.getTracks('s1');
-    await sdk.getSubtracks('s1', 'role', 0, 10);
-    await sdk.getSubtrackCount('s1', 'role', 'active');
-    await sdk.getSubscriberCount('s1');
-    await sdk.getSubscriberList('s1', 0, 5);
     sdk.peerMessage('s1', 'PING', { x: 1 });
+    // queries resolve with the server's answer, which this test does not send
+    const queries = [
+      sdk.getStreamInfo('s1'),
+      sdk.getBroadcastObject('s1'),
+      sdk.getRoomInfo('roomA', 's1'),
+      sdk.getTracks('s1'),
+      sdk.getSubtracks('s1', 'role', 0, 10),
+      sdk.getSubtrackCount('s1', 'role', 'active'),
+      sdk.getSubscriberCount('s1'),
+      sdk.getSubscriberList('s1', 0, 5),
+    ];
+    await new Promise((r) => setTimeout(r, 0));
     await sdk.requestVideoTrackAssignments('s1');
     await sdk.assignVideoTrack('s1', 'vId', true);
     await sdk.updateVideoTrackAssignments({ streamId: 's1', offset: 0, size: 10 });
@@ -62,6 +66,7 @@ describe('signaling parity sends correct commands', () => {
     expect(cmds).toEqual([
       'toggleVideo',
       'toggleAudio',
+      'peerMessageCommand',
       'getStreamInfo',
       'getBroadcastObject',
       'getRoomInfo',
@@ -70,13 +75,13 @@ describe('signaling parity sends correct commands', () => {
       'getSubtracksCount',
       'getSubscriberCount',
       'getSubscribers',
-      'peerMessageCommand',
       'getVideoTrackAssignmentsCommand',
       'assignVideoTrackCommand',
       'updateVideoTrackAssignmentsCommand',
       'setMaxVideoTrackCountCommand',
     ]);
     sdk.close();
+    await Promise.allSettled(queries);
     vi.unstubAllGlobals();
   });
 });

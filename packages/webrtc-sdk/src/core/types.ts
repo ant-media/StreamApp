@@ -93,8 +93,6 @@ export interface JoinOptions {
   /** Track configuration helpers */
   enableTracks?: string[];
   disableTracksByDefault?: boolean;
-  /** Timeout for join to resolve before rejecting */
-  timeoutMs?: number;
 }
 
 /**

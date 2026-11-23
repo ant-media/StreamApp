@@ -10,7 +10,8 @@ export interface IWebSocketAdaptor {
   isConnected(): boolean;
   isConnecting(): boolean;
   connect(): void;
-  send(text: string): void;
+  /** False when the socket is not open; nothing is sent then. */
+  send(text: string): boolean;
   close(): void;
 }
 
@@ -87,10 +88,9 @@ export class WebSocketAdaptor extends Emitter<EventMap> implements IWebSocketAda
     ws.onerror = e => {
       this.clearPing();
       this.log.error("websocket error", e);
-      this.opts.webrtcadaptor.notifyEventListeners("error", {
-        error: "WebSocketNotConnected",
-        message: "websocket error",
-      });
+      // reported like a server error frame; the close that follows starts the reconnect
+      const frame = { definition: "WebSocketNotConnected" };
+      this.opts.webrtcadaptor.notifyEventListeners("error", frame);
     };
 
     ws.onclose = ev => {
@@ -108,20 +108,14 @@ export class WebSocketAdaptor extends Emitter<EventMap> implements IWebSocketAda
     return this.ws?.readyState === WebSocket.CONNECTING;
   }
 
-  send(text: string): void {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+  send(text: string): boolean {
+    if (this.ws?.readyState !== WebSocket.OPEN) {
       this.log.warn("send while not connected");
-      try {
-        this.ws?.send(text);
-      } catch {}
-      this.opts.webrtcadaptor.notifyEventListeners("error", {
-        error: "WebSocketNotConnected",
-        message: text,
-      });
-      return;
+      return false;
     }
     this.log.debug("send: %s", text);
     this.ws.send(text);
+    return true;
   }
 
   /** User-initiated close: the socket is detached first, so no closed/error event follows. */
