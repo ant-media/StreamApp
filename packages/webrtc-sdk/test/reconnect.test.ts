@@ -1,73 +1,448 @@
-import { describe, it, expect } from 'vitest';
-import { WebRTCClient } from '../src/core/webrtc-client.js';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { StreamingClient } from '../src/client/streaming-client.js';
 
 if (typeof (global as any).MediaStream === 'undefined') {
   (global as any).MediaStream = class {} as any;
 }
 
-// mock MediaStream/getUserMedia
-try {
-  Object.defineProperty(globalThis, 'navigator', {
-    value: {
-      mediaDevices: {
-        getUserMedia: async () => {
-          const ms = new MediaStream() as any;
-          ms.getTracks = () => [];
-          ms.getVideoTracks = () => [];
-          ms.getAudioTracks = () => [];
-          return ms as MediaStream;
-        },
-        enumerateDevices: async () => [],
-      },
-    },
-    configurable: true,
-  });
-} catch {}
+/** Socket mock driven like a server would: open(), serverSend(), drop(). */
+class MockWebSocket {
+  static CONNECTING = 0;
+  static OPEN = 1;
+  static CLOSED = 3;
+  static instances: MockWebSocket[] = [];
+  readyState = MockWebSocket.CONNECTING;
+  sent: any[] = [];
+  onopen: (() => void) | null = null;
+  onmessage: ((ev: { data: string }) => void) | null = null;
+  onerror: ((e: unknown) => void) | null = null;
+  onclose: ((e: unknown) => void) | null = null;
+  constructor(public url: string) {
+    MockWebSocket.instances.push(this);
+  }
+  send(text: string) {
+    this.sent.push(JSON.parse(text));
+  }
+  close() {
+    this.readyState = MockWebSocket.CLOSED;
+  }
+  open() {
+    this.readyState = MockWebSocket.OPEN;
+    this.onopen?.();
+  }
+  serverSend(obj: Record<string, unknown>) {
+    this.onmessage?.({ data: JSON.stringify(obj) });
+  }
+  /** Failed connection: browsers fire error, then close. */
+  fail() {
+    this.readyState = MockWebSocket.CLOSED;
+    this.onerror?.({});
+    this.onclose?.({});
+  }
+  /** Unexpected close, as when the network or server goes away. */
+  drop() {
+    this.readyState = MockWebSocket.CLOSED;
+    this.onclose?.({});
+  }
+}
 
 class MockPC {
+  static instances: MockPC[] = [];
   localDescription: any;
-  iceConnectionState = 'connected';
+  iceConnectionState = 'new';
   onicecandidate: ((ev: any) => void) | null = null;
   oniceconnectionstatechange: (() => void) | null = null;
+  ontrack: ((ev: any) => void) | null = null;
+  ondatachannel: ((ev: any) => void) | null = null;
+  constructor() { MockPC.instances.push(this); }
   getSenders() { return []; }
   addTrack() {}
-  async createOffer(){ return { type: 'offer' as const, sdp: 'v=0\n' }; }
+  createDataChannel() { return { send: vi.fn(), addEventListener: vi.fn(), removeEventListener: vi.fn() }; }
+  async createOffer() { return { type: 'offer' as const, sdp: 'v=0\n' }; }
+  async createAnswer() { return { type: 'answer' as const, sdp: 'v=0\n' }; }
   async setLocalDescription(desc: any) { this.localDescription = desc; }
+  async setRemoteDescription() {}
   close() { this.iceConnectionState = 'closed'; }
 }
-// @ts-ignore
-(global as any).RTCPeerConnection = MockPC;
-// @ts-ignore
-(global as any).RTCSessionDescription = function(x:any){ return x; };
+
+const lastWs = () => MockWebSocket.instances[MockWebSocket.instances.length - 1];
+const cmds = (ws: MockWebSocket, command: string) => ws.sent.filter(m => m.command === command);
+
+/** Client over the mocked socket, opened, with a deterministic (jitter-free) backoff. */
+async function makeClient(opts: { autoReconnect?: boolean } = {}) {
+  const client = new StreamingClient({
+    websocketURL: 'wss://x',
+    onlyDataChannel: true,
+    autoReconnect: opts.autoReconnect ?? true,
+    reconnectConfig: { backoff: 'exp', baseMs: 500, maxMs: 8000, jitter: 0 },
+  });
+  const ws = lastWs();
+  ws.open();
+  await client.ready();
+  return { client, ws, sent: ws.sent };
+}
+
+/** Drive the peer for a stream into an ICE state and fire its handler. */
+function setIce(client: StreamingClient, streamId: string, state: string) {
+  // @ts-ignore private
+  const ctx = client['peers'].get(streamId);
+  if (!ctx) throw new Error(`no peer for ${streamId}`);
+  ctx.pc.iceConnectionState = state;
+  ctx.pc.oniceconnectionstatechange?.();
+}
+
+/** publish + server "start" so a peer connection exists. */
+async function publishAndStart(client: StreamingClient, ws: MockWebSocket, streamId: string) {
+  await client.publish(streamId);
+  ws.serverSend({ command: 'start', streamId });
+  await vi.advanceTimersByTimeAsync(0);
+}
 
 describe('auto reconnect', () => {
-  it('schedules reconnect on ice disconnected/failed', async () => {
-    const sent: any[] = [];
-    const adaptor = new WebRTCClient({ websocketURL: 'wss://x', isPlayMode: false, mediaConstraints: { audio: false, video: false }, autoReconnect: true });
-    // @ts-ignore
-    adaptor['ws'] = { send: (t: string) => sent.push(JSON.parse(t)) } as any;
-    // @ts-ignore
-    adaptor['notify']('initialized', undefined as any);
+  beforeEach(() => {
+    MockWebSocket.instances = [];
+    MockPC.instances = [];
+    vi.stubGlobal('WebSocket', MockWebSocket);
+    vi.stubGlobal('RTCPeerConnection', MockPC);
+    vi.stubGlobal('RTCSessionDescription', function (x: any) { return x; });
+    vi.useFakeTimers();
+  });
 
-    await adaptor.publish('s1');
-    // Simulate server start to create offer
-    // @ts-ignore
-    adaptor['notify']('start', { streamId: 's1' } as any);
-    await new Promise((r) => setTimeout(r, 0));
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
 
-    // Flip state to failed (immediate reconnect path) and trigger
-    // @ts-ignore
-    const ctx = adaptor['peers'].get('s1');
-    ctx.pc.iceConnectionState = 'failed';
-    ctx.pc.oniceconnectionstatechange && ctx.pc.oniceconnectionstatechange();
+  it('schedules reconnect on ice failed and republishes', async () => {
+    const { client, ws, sent } = await makeClient();
+    await publishAndStart(client, ws, 's1');
+    expect(sent.filter(m => m.command === 'publish')).toHaveLength(1);
 
-    // allow reconnect timers (~500ms + 500ms)
-    await new Promise((r) => setTimeout(r, 1400));
+    setIce(client, 's1', 'failed');
+    // first backoff step is baseMs, then 500ms before the actual republish
+    await vi.advanceTimersByTimeAsync(500 + 500);
 
-    // Should attempt to stop and then publish again -> look for at least another publish after initial
-    const pubs = sent.filter(m => m.command === 'publish');
-    expect(pubs.length).toBeGreaterThanOrEqual(2);
+    expect(sent.filter(m => m.command === 'publish').length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('cancels a pending reconnect when ice recovers, and emits reconnected once', async () => {
+    const { client, ws, sent } = await makeClient();
+    await publishAndStart(client, ws, 's1');
+
+    const finished: string[] = [];
+    const recovered: string[] = [];
+    client.on('publish_finished', ({ streamId }) => finished.push(streamId));
+    client.on('reconnected', ({ streamId }) => recovered.push(streamId));
+
+    setIce(client, 's1', 'disconnected');
+    // @ts-ignore private
+    expect(client['reconnectTimers'].has('s1')).toBe(true);
+
+    // ICE heals before the scheduled teardown runs
+    await vi.advanceTimersByTimeAsync(200);
+    setIce(client, 's1', 'connected');
+
+    // @ts-ignore private
+    expect(client['reconnectTimers'].has('s1')).toBe(false);
+    expect(recovered).toEqual(['s1']);
+
+    // nothing tears the stream down afterwards
+    await vi.advanceTimersByTimeAsync(10000);
+    expect(sent.filter(m => m.command === 'stop')).toHaveLength(0);
+    expect(finished).toEqual([]);
+    expect(sent.filter(m => m.command === 'publish')).toHaveLength(1);
+    expect(recovered).toEqual(['s1']);
+  });
+
+  it('does not tear down a stream that healed by the time the timer fires', async () => {
+    const { client, ws, sent } = await makeClient();
+    await publishAndStart(client, ws, 's1');
+
+    // schedule a reconnect, then heal the pc silently (no state-change event)
+    setIce(client, 's1', 'failed');
+    // @ts-ignore private
+    client['peers'].get('s1')!.pc.iceConnectionState = 'connected';
+
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(sent.filter(m => m.command === 'stop')).toHaveLength(0);
+    expect(sent.filter(m => m.command === 'publish')).toHaveLength(1);
+  });
+
+  it('grows the backoff delay across consecutive failed restarts', async () => {
+    const { client, ws, sent } = await makeClient();
+    await publishAndStart(client, ws, 's1');
+
+    const publishCount = () => sent.filter(m => m.command === 'publish').length;
+    setIce(client, 's1', 'failed');
+    // first attempt: baseMs, then 500ms before the actual republish
+    await vi.advanceTimersByTimeAsync(999);
+    expect(publishCount()).toBe(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(publishCount()).toBe(2);
+
+    // the server never answers: the watchdog retries at max(3000, baseMs * 2^N), plus 500ms
+    for (const delay of [3000, 3000, 4000, 8000]) {
+      const before = publishCount();
+      await vi.advanceTimersByTimeAsync(delay + 500 - 1);
+      expect(publishCount()).toBe(before);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(publishCount()).toBe(before + 1);
+    }
+  });
+
+  it('a user stop() resets the backoff', async () => {
+    const { client, ws } = await makeClient();
+    await publishAndStart(client, ws, 's1');
+
+    setIce(client, 's1', 'failed');
+    // @ts-ignore private
+    expect(client['reconnectAttempts'].get('s1')).toBe(1);
+
+    client.stop('s1');
+    // @ts-ignore private
+    expect(client['reconnectAttempts'].has('s1')).toBe(false);
+    // @ts-ignore private
+    expect(client['reconnectTimers'].has('s1')).toBe(false);
   });
 });
 
+describe('websocket reconnect', () => {
+  beforeEach(() => {
+    MockWebSocket.instances = [];
+    MockPC.instances = [];
+    vi.stubGlobal('WebSocket', MockWebSocket);
+    vi.stubGlobal('RTCPeerConnection', MockPC);
+    vi.stubGlobal('RTCSessionDescription', function (x: any) { return x; });
+    vi.useFakeTimers();
+  });
 
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it('opens a new socket after the backoff delay when the socket drops', async () => {
+    const { client, ws } = await makeClient();
+    const closed = vi.fn();
+    client.on('closed', closed);
+
+    ws.drop();
+    expect(closed).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(499);
+    expect(MockWebSocket.instances).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(MockWebSocket.instances).toHaveLength(2);
+
+    // a failed attempt backs off further: 1000ms
+    lastWs().drop();
+    await vi.advanceTimersByTimeAsync(999);
+    expect(MockWebSocket.instances).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(MockWebSocket.instances).toHaveLength(3);
+
+    // a successful open resets the backoff
+    lastWs().open();
+    lastWs().drop();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(MockWebSocket.instances).toHaveLength(4);
+    client.close();
+  });
+
+  it('does not reopen after close()', async () => {
+    const { client, ws } = await makeClient();
+    client.close();
+    ws.drop();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(MockWebSocket.instances).toHaveLength(1);
+  });
+
+  it('does not reopen with autoReconnect: false', async () => {
+    const { ws } = await makeClient({ autoReconnect: false });
+    ws.drop();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(MockWebSocket.instances).toHaveLength(1);
+  });
+
+  it('with autoReconnect: false, publish() opens a new socket and ready() reports its failure', async () => {
+    const { client, ws } = await makeClient({ autoReconnect: false });
+    ws.drop();
+
+    const pending = client.publish('s1');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(MockWebSocket.instances).toHaveLength(2);
+    lastWs().open();
+    await pending;
+    expect(cmds(lastWs(), 'publish')).toHaveLength(1);
+
+    lastWs().drop();
+    const ready = client.ready();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(MockWebSocket.instances).toHaveLength(3);
+    lastWs().fail();
+    await expect(ready).rejects.toThrow('WebSocketNotConnected');
+    client.close();
+  });
+
+  it('a failed send between attempts does not reject a pending ready()', async () => {
+    const { client, ws } = await makeClient();
+    ws.drop();
+    let state = 'pending';
+    client.ready().then(() => (state = 'resolved'), () => (state = 'rejected'));
+    // socket is down, reconnect scheduled: this send fails
+    client.toggleVideo('s1', 't1', true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(state).toBe('pending');
+
+    await vi.advanceTimersByTimeAsync(500);
+    lastWs().open();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(state).toBe('resolved');
+    client.close();
+  });
+
+  it('a recovery announces one attempt and one reconnected', async () => {
+    const { client, ws } = await makeClient();
+    const events: string[] = [];
+    client.on('reconnection_attempt_for_publisher', ({ streamId }) => events.push(`attempt:${streamId}`));
+    client.on('reconnected', ({ streamId }) => events.push(`reconnected:${streamId}`));
+    await publishAndStart(client, ws, 'p1');
+    setIce(client, 'p1', 'connected');
+
+    ws.drop();
+    await vi.advanceTimersByTimeAsync(500);
+    lastWs().open();
+    await vi.advanceTimersByTimeAsync(1000);
+    lastWs().serverSend({ command: 'start', streamId: 'p1' });
+    await vi.advanceTimersByTimeAsync(0);
+    setIce(client, 'p1', 'connected');
+
+    expect(events).toEqual(['attempt:p1', 'reconnected:p1']);
+    client.close();
+  });
+
+  it('close() while a reconnect is scheduled leaves no timer behind', async () => {
+    const { client, ws } = await makeClient();
+    await publishAndStart(client, ws, 's1');
+    setIce(client, 's1', 'failed');
+    ws.drop();
+
+    client.close();
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(MockWebSocket.instances).toHaveLength(1);
+  });
+
+  it('server_will_stop drops the socket and opens a new one', async () => {
+    const { client, ws } = await makeClient();
+    const events: string[] = [];
+    client.on('server_will_stop', () => events.push('server_will_stop'));
+    client.on('closed', () => events.push('closed'));
+
+    ws.serverSend({ command: 'server_will_stop' });
+    expect(events).toEqual(['server_will_stop', 'closed']);
+    expect(ws.readyState).toBe(MockWebSocket.CLOSED);
+
+    await vi.advanceTimersByTimeAsync(500);
+    expect(MockWebSocket.instances).toHaveLength(2);
+    lastWs().open();
+    await expect(client.ready()).resolves.toBeUndefined();
+    client.close();
+  });
+
+  it('restarts active publish and play on the new socket and emits reconnected', async () => {
+    const { client, ws } = await makeClient();
+    const finished: string[] = [];
+    const recovered: string[] = [];
+    client.on('publish_finished', ({ streamId }) => finished.push(streamId));
+    client.on('play_finished', ({ streamId }) => finished.push(streamId));
+    client.on('reconnected', ({ streamId }) => recovered.push(streamId));
+
+    await publishAndStart(client, ws, 'p1');
+    await client.play('v1');
+    ws.serverSend({ command: 'takeConfiguration', streamId: 'v1', type: 'offer', sdp: 'v=0' });
+    await vi.advanceTimersByTimeAsync(0);
+    setIce(client, 'p1', 'connected');
+    setIce(client, 'v1', 'connected');
+
+    ws.drop();
+    await vi.advanceTimersByTimeAsync(500);
+    const ws2 = lastWs();
+    expect(ws2).not.toBe(ws);
+    ws2.open();
+    // force path: backoff step, then the 500ms restart delay
+    await vi.advanceTimersByTimeAsync(1000);
+
+    expect(cmds(ws2, 'publish').map(m => m.streamId)).toEqual(['p1']);
+    expect(cmds(ws2, 'play').map(m => m.streamId)).toEqual(['v1']);
+
+    // server answers the restart; the new peers connect
+    ws2.serverSend({ command: 'start', streamId: 'p1' });
+    ws2.serverSend({ command: 'takeConfiguration', streamId: 'v1', type: 'offer', sdp: 'v=0' });
+    await vi.advanceTimersByTimeAsync(0);
+    setIce(client, 'p1', 'connected');
+    setIce(client, 'v1', 'connected');
+
+    expect(recovered.sort()).toEqual(['p1', 'v1']);
+    expect(finished).toEqual([]);
+    client.close();
+  });
+
+  it('retries a restart that does not reach ICE connected, until the user stops', async () => {
+    const { client, ws, sent } = await makeClient();
+    await publishAndStart(client, ws, 's1');
+    setIce(client, 's1', 'failed');
+    // backoff 500 + restart 500: first republish
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(cmds(ws, 'publish')).toHaveLength(2);
+
+    // the server never answers: the watchdog restarts again
+    await vi.advanceTimersByTimeAsync(3000 + 500);
+    expect(cmds(ws, 'publish')).toHaveLength(3);
+
+    client.stop('s1');
+    const count = sent.length;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(cmds(ws, 'publish')).toHaveLength(3);
+    expect(sent.slice(count).filter(m => m.command !== 'ping')).toEqual([]);
+  });
+
+  it('keeps publish_finished from the app during a recovery, also from the server', async () => {
+    const { client, ws } = await makeClient();
+    const finished: string[] = [];
+    client.on('publish_finished', ({ streamId }) => finished.push(streamId));
+    await publishAndStart(client, ws, 's1');
+
+    setIce(client, 's1', 'failed');
+    await vi.advanceTimersByTimeAsync(500);
+    // the recovery teardown told the server; it answers with its own notification
+    expect(cmds(ws, 'stop')).toHaveLength(1);
+    ws.serverSend({ command: 'notification', definition: 'publish_finished', streamId: 's1' });
+    await vi.advanceTimersByTimeAsync(500);
+
+    expect(cmds(ws, 'publish')).toHaveLength(2);
+    expect(finished).toEqual([]);
+    client.close();
+  });
+
+  it('stop() inside the 500ms restart window does not republish', async () => {
+    const { client, ws } = await makeClient();
+    await publishAndStart(client, ws, 's1');
+    setIce(client, 's1', 'failed');
+    // backoff elapsed: torn down, restart pending
+    await vi.advanceTimersByTimeAsync(500);
+    client.stop('s1');
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(cmds(ws, 'publish')).toHaveLength(1);
+  });
+
+  it('close() inside the 500ms restart window does not republish', async () => {
+    const { client, ws } = await makeClient();
+    await publishAndStart(client, ws, 's1');
+    setIce(client, 's1', 'failed');
+    await vi.advanceTimersByTimeAsync(500);
+    client.close();
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(cmds(ws, 'publish')).toHaveLength(1);
+  });
+});

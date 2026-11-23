@@ -1,6 +1,23 @@
 import { Logger } from "../utils/logger.js";
 import { Emitter } from "../core/emitter.js";
-import type { EventMap } from "../core/events.js";
+import type {
+  BroadcastObject,
+  EventMap,
+  IceServerConfigPayload,
+  NotificationPayload,
+  RoomInformation,
+  RoomJoined,
+  RoomLeft,
+  StreamInformation,
+  SubscriberCount,
+  SubscriberList,
+  SubtrackCount,
+  SubtrackList,
+  TakeCandidatePayload,
+  TakeConfigurationPayload,
+  TrackList,
+  Unsubscribe,
+} from "../core/events.js";
 import { MediaManager } from "../core/media-manager.js";
 import type { BaseClientOptions, GroupedDevices } from "../core/types.js";
 import { WebSocketAdaptor } from "../core/websocket-adaptor.js";
@@ -32,7 +49,11 @@ interface ChunkState {
   expected: number;
   received: number;
   buffers: Uint8Array[];
+  /** Last activity, used to drop reassembly state of interrupted transfers. */
+  ts: number;
 }
+
+const CHUNK_TTL_MS = 30_000;
 
 interface RemoteAudioMeter {
   analyser: AnalyserNode;
@@ -40,6 +61,20 @@ interface RemoteAudioMeter {
   data: Uint8Array;
   source: MediaStreamAudioSourceNode;
 }
+
+/**
+ * How long a locally emitted finished event suppresses the server's matching notification.
+ * Removable once stop() resolves on the server notification instead of synthesizing one.
+ */
+const LOCAL_FINISH_DEDUPE_MS = 5000;
+
+/** getUserMedia failures v1 (media_manager.js) reports under their own name. */
+const V1_MEDIA_ERRORS = [
+  "NotAllowedError",
+  "NotFoundError",
+  "NotReadableError",
+  "OverconstrainedError",
+];
 
 interface ReconnectConfig {
   backoff: "fixed" | "exp";
@@ -72,6 +107,9 @@ export abstract class BaseClient extends Emitter<EventMap> {
 
   protected ws?: WebSocketAdaptor;
   protected media: MediaManager;
+  /** False when the caller injected `mediaManager`; only an own manager is disposed on close(). */
+  private readonly ownsMedia: boolean;
+  private mediaUnsubs: Unsubscribe[];
   protected get mediaManager(): MediaManager {
     return this.media;
   }
@@ -99,19 +137,41 @@ export abstract class BaseClient extends Emitter<EventMap> {
   protected activeStreams: Map<string, ActiveStreamInfo> = new Map();
   protected reconnectTimers: Map<string, ReturnType<typeof setTimeout>> = new Map();
   protected lastReconnectAt: Map<string, number> = new Map();
+  /** Consecutive reconnect attempts per stream; drives exponential backoff. */
+  protected reconnectAttempts: Map<string, number> = new Map();
+  /** Streams with a reconnect in flight, so `reconnected` fires once per recovery. */
+  protected reconnectInFlight: Set<string> = new Set();
+  /** Streams we already emitted a finished event for, to swallow the server's duplicate. */
+  protected locallyFinished: Set<string> = new Set();
+  private locallyFinishedTimers: Map<string, ReturnType<typeof setTimeout>> = new Map();
   protected remoteStreams: Map<string, MediaStream> = new Map();
   protected audioContext: AudioContext | null = null;
   protected remoteMeters: Map<string, RemoteAudioMeter> = new Map();
   protected idMapping: Record<string, Record<string, string>> = Object.create(null);
+  /** Pending 500ms restart of a recovering stream, so stop()/close() can cancel it. */
+  private restartTimers: Map<string, ReturnType<typeof setTimeout>> = new Map();
+  private statsTimers: Map<string, ReturnType<typeof setInterval>> = new Map();
+  private socketTimer: ReturnType<typeof setTimeout> | null = null;
+  private socketAttempts = 0;
+  private wasOpened = false;
+  private closed = false;
+  private readyWaiters: Array<{ resolve: () => void; reject: (e: Error) => void }> = [];
+  /** Constructor's getUserMedia; never rejects, publish checks for a stream afterwards. */
+  private mediaReady: Promise<void> = Promise.resolve();
+  /** v1 parity: ICE servers given by the user are not replaced by the server's. */
+  protected readonly userIceServers: boolean;
 
   constructor(opts: BaseClientOptions) {
     super();
+    if (!opts.websocketURL) throw new Error("websocketURL is required");
     this.isPlayMode = !!opts.isPlayMode;
     this.onlyDataChannel = !!opts.onlyDataChannel;
     this.sanitizeDcStrings = !!opts.sanitizeDataChannelStrings;
     this.autoReconnect = opts.autoReconnect ?? true;
     this.remoteVideo = opts.remoteVideo ?? null;
     this.log = new Logger(opts.debug ? "debug" : "info");
+    this.peerConfig = { ...this.peerConfig, ...opts.peerConnectionConfig };
+    this.userIceServers = !!opts.peerConnectionConfig?.iceServers;
 
     if (opts.reconnectConfig) {
       this.reconnectConfig = {
@@ -122,41 +182,80 @@ export abstract class BaseClient extends Emitter<EventMap> {
       };
     }
 
+    this.ownsMedia = !opts.mediaManager;
     this.media =
       opts.mediaManager ??
       new MediaManager({ mediaConstraints: opts.mediaConstraints, localVideo: opts.localVideo });
 
-    this.media.on("devices_updated", g => this.emit("devices_updated", g));
-    this.media.on("local_tracks_changed", () => {
-      void this.applyLocalTracks();
-    });
+    const mediaEvents = [
+      "devices_updated",
+      "local_tracks_changed",
+      "local_track_paused",
+      "local_track_resumed",
+      "error",
+      "notification:screen_share_stopped",
+    ] as const;
+    this.mediaUnsubs = mediaEvents.map(ev =>
+      this.media.on(ev, (p: unknown) => (this.emit as (e: string, p: unknown) => void)(ev, p))
+    );
+    this.mediaUnsubs.push(
+      this.media.on("local_tracks_changed", () => {
+        void this.applyLocalTracks();
+      })
+    );
 
     if (!this.isPlayMode && !this.onlyDataChannel) {
-      this.media.initLocalStream().catch(() => {
-        this.emit("error", { error: "getUserMediaIsNotAllowed" });
-      });
+      this.mediaReady = this.initMedia().catch(() => undefined);
     }
 
-    if (opts.websocketURL || opts.httpEndpointUrl) {
-      this.ws = new WebSocketAdaptor({
-        websocketURL: opts.websocketURL,
-        httpEndpointUrl: opts.httpEndpointUrl,
-        webrtcadaptor: {
-          notifyEventListeners: (info: string, obj?: unknown) =>
-            this.handleTransportEvent(info, obj),
-        },
-        debug: opts.debug,
-      });
-    }
+    this.ws = new WebSocketAdaptor({
+      websocketURL: opts.websocketURL,
+      webrtcadaptor: {
+        notifyEventListeners: (info: string, obj?: unknown) => this.handleTransportEvent(info, obj),
+      },
+      debug: opts.debug,
+    });
   }
 
   /**
-   * Resolves when underlying signaling is initialized and ready.
+   * Resolves when the socket is open. Rejects when the current or next connection attempt fails,
+   * and after close(); reconnecting goes on in the background.
    */
   async ready(): Promise<void> {
     if (this.isReady) return;
-    await new Promise<void>(resolve => {
-      this.once("initialized", () => resolve());
+    if (this.closed) throw new Error("WebSocketNotConnected");
+    // no reconnect scheduled (e.g. autoReconnect: false): start an attempt to wait for
+    if (!this.socketTimer) this.ws?.connect();
+    await new Promise<void>((resolve, reject) => this.readyWaiters.push({ resolve, reject }));
+  }
+
+  private settleReady(err?: Error): void {
+    for (const waiter of this.readyWaiters.splice(0)) {
+      if (err) waiter.reject(err);
+      else waiter.resolve();
+    }
+  }
+
+  /** ready(), plus the local stream when publishing media; rejects with the getUserMedia error. */
+  protected async readyToPublish(): Promise<void> {
+    if (this.isPlayMode || this.onlyDataChannel) return this.ready();
+    await Promise.all([this.ready(), this.mediaReady]);
+    if (this.media.getLocalStream()) return;
+    // first attempt failed; access may have been granted since
+    const retry = this.initMedia();
+    this.mediaReady = retry.catch(() => undefined);
+    await retry;
+  }
+
+  /** getUserMedia, reporting each failure once under v1's error name. */
+  private initMedia(): Promise<void> {
+    return this.media.initLocalStream().catch((e: unknown) => {
+      const { name, message } = (e ?? {}) as { name?: string; message?: string };
+      this.emit("error", {
+        error: name && V1_MEDIA_ERRORS.includes(name) ? name : "getUserMediaIsNotAllowed",
+        message,
+      });
+      throw e;
     });
   }
 
@@ -164,20 +263,14 @@ export abstract class BaseClient extends Emitter<EventMap> {
    * Stop an active stream (publish or play) and close its peer connection.
    */
   stop(streamId: string): void {
-    const ctx = this.peers.get(streamId);
-    const active = this.activeStreams.get(streamId);
-    const mode = (ctx && ctx.mode) || (active && active.mode);
-    if (ctx) {
-      try {
-        ctx.pc.close();
-      } catch (e) {
-        this.log.warn("pc.close failed", e);
-      }
-      this.peers.delete(streamId);
-    }
-    this.clearActiveStream(streamId);
+    this.endStream(streamId, true);
+  }
 
-    if (this.ws) {
+  /** Clear the stream and emit its finished event; only a local stop tells the server. */
+  private endStream(streamId: string, notifyServer: boolean): void {
+    const mode = this.peers.get(streamId)?.mode || this.activeStreams.get(streamId)?.mode;
+    this.clearStream(streamId);
+    if (notifyServer && this.ws) {
       this.sendCommand({ command: "stop", streamId });
     }
     if (mode === "publish") {
@@ -189,6 +282,82 @@ export abstract class BaseClient extends Emitter<EventMap> {
       this.emit("publish_finished", { streamId });
       this.emit("play_finished", { streamId });
     }
+    this.markLocallyFinished(streamId);
+  }
+
+  /** Remember a locally emitted finished event so the server's own notification is not re-emitted. */
+  private markLocallyFinished(streamId: string): void {
+    this.clearLocalFinishTimer(streamId);
+    this.locallyFinished.add(streamId);
+    this.locallyFinishedTimers.set(
+      streamId,
+      setTimeout(() => {
+        this.locallyFinished.delete(streamId);
+        this.locallyFinishedTimers.delete(streamId);
+      }, LOCAL_FINISH_DEDUPE_MS)
+    );
+  }
+
+  /** True when this finished notification duplicates one we already emitted locally. */
+  private consumeLocallyFinished(streamId: string): boolean {
+    if (!this.locallyFinished.has(streamId)) return false;
+    this.locallyFinished.delete(streamId);
+    this.clearLocalFinishTimer(streamId);
+    return true;
+  }
+
+  private clearLocalFinishTimer(streamId: string): void {
+    const timer = this.locallyFinishedTimers.get(streamId);
+    if (timer) {
+      clearTimeout(timer);
+      this.locallyFinishedTimers.delete(streamId);
+    }
+  }
+
+  private cancelReconnect(streamId: string): void {
+    const timer = this.reconnectTimers.get(streamId);
+    if (timer) {
+      clearTimeout(timer);
+      this.reconnectTimers.delete(streamId);
+    }
+  }
+
+  private cancelRestart(streamId: string): void {
+    const timer = this.restartTimers.get(streamId);
+    if (timer) {
+      clearTimeout(timer);
+      this.restartTimers.delete(streamId);
+    }
+  }
+
+  /** Close the peer connection and drop its negotiation state; the stream stays active. */
+  private closePeer(streamId: string): void {
+    const ctx = this.peers.get(streamId);
+    if (ctx) {
+      try {
+        ctx.pc.close();
+      } catch (e) {
+        this.log.warn("pc.close failed", e);
+      }
+      this.peers.delete(streamId);
+    }
+    this.remoteDescriptionSet.delete(streamId);
+    this.candidateQueue.delete(streamId);
+    delete this.idMapping[streamId];
+  }
+
+  /** Drop every per-stream map entry and timer of a stream. */
+  private clearStream(streamId: string): void {
+    this.closePeer(streamId);
+    this.activeStreams.delete(streamId);
+    this.remoteStreams.delete(streamId);
+    this.lastReconnectAt.delete(streamId);
+    this.reconnectAttempts.delete(streamId);
+    this.reconnectInFlight.delete(streamId);
+    this.cancelReconnect(streamId);
+    this.cancelRestart(streamId);
+    this.disableStats(streamId);
+    this.disableRemoteAudioLevel(streamId);
   }
 
   /** Configure reconnect backoff at runtime. */
@@ -272,8 +441,8 @@ export abstract class BaseClient extends Emitter<EventMap> {
     this.media.unmuteLocalMic();
   }
 
-  setVolumeLevel(level: number): void {
-    this.media.setVolumeLevel(level);
+  async setVolumeLevel(level: number): Promise<void> {
+    await this.media.setVolumeLevel(level);
   }
 
   async enableAudioLevelForLocalStream(
@@ -373,21 +542,20 @@ export abstract class BaseClient extends Emitter<EventMap> {
   }
 
   enableStats(streamId: string, periodMs = 5000): void {
-    const key = `__stats_${streamId}`;
-    if ((this as unknown as Record<string, unknown>)[key]) return;
-    (this as unknown as Record<string, unknown>)[key] = setInterval(() => {
-      void this.getStats(streamId);
-    }, periodMs);
+    if (this.statsTimers.has(streamId)) return;
+    this.statsTimers.set(
+      streamId,
+      setInterval(() => {
+        void this.getStats(streamId);
+      }, periodMs)
+    );
   }
 
   disableStats(streamId: string): void {
-    const key = `__stats_${streamId}`;
-    const timer = (this as unknown as Record<string, unknown>)[key] as
-      | ReturnType<typeof setInterval>
-      | undefined;
+    const timer = this.statsTimers.get(streamId);
     if (timer) {
       clearInterval(timer);
-      delete (this as unknown as Record<string, unknown>)[key];
+      this.statsTimers.delete(streamId);
     }
   }
 
@@ -441,15 +609,42 @@ export abstract class BaseClient extends Emitter<EventMap> {
   }
 
   close(): void {
-    for (const streamId of Array.from(this.peers.keys())) {
+    if (this.closed) return;
+    this.closed = true;
+    if (this.socketTimer) {
+      clearTimeout(this.socketTimer);
+      this.socketTimer = null;
+    }
+    // also streams waiting for the server's start or mid-restart
+    for (const streamId of new Set([...this.peers.keys(), ...this.activeStreams.keys()])) {
       this.stop(streamId);
     }
+    for (const streamId of Array.from(this.statsTimers.keys())) {
+      this.disableStats(streamId);
+    }
+    for (const streamId of Array.from(this.locallyFinishedTimers.keys())) {
+      this.clearLocalFinishTimer(streamId);
+    }
+    this.locallyFinished.clear();
+    this.isReady = false;
+    this.settleReady(new Error("WebSocketNotConnected"));
     try {
       this.ws?.close();
     } catch (e) {
       this.log.warn("ws close failed", e);
     }
-    this.emit("closed", undefined as never);
+    for (const unsub of this.mediaUnsubs) unsub();
+    for (const streamId of Array.from(this.remoteMeters.keys())) {
+      this.disableRemoteAudioLevel(streamId);
+    }
+    try {
+      this.audioContext?.close().catch(e => this.log.warn("audio context close failed", e));
+    } catch (e) {
+      this.log.warn("audio context close failed", e);
+    }
+    this.audioContext = null;
+    if (this.ownsMedia) this.media.dispose();
+    this.emit("closed", undefined);
   }
 
   setSanitizeDataChannelStrings(enabled: boolean): void {
@@ -524,10 +719,6 @@ export abstract class BaseClient extends Emitter<EventMap> {
     this.activeStreams.set(streamId, info);
   }
 
-  protected clearActiveStream(streamId: string): void {
-    this.activeStreams.delete(streamId);
-  }
-
   protected getActiveStream(streamId: string): ActiveStreamInfo | undefined {
     return this.activeStreams.get(streamId);
   }
@@ -546,11 +737,15 @@ export abstract class BaseClient extends Emitter<EventMap> {
   }
 
   protected onStartCommand(streamId: string): void {
-    void this.startPublishing(streamId);
+    this.startPublishing(streamId).catch((e: unknown) => {
+      this.log.warn("start publishing failed", e);
+      this.emit("error", { error: e instanceof Error ? e.message : String(e), message: e });
+    });
   }
 
-  protected onRemoteOfferAnswered(streamId: string): void {
-    this.emit("play_started", { streamId });
+  /** Answer sent for a server offer. play_started comes from the server, not from here. */
+  protected onRemoteOfferAnswered(_streamId: string): void {
+    // subclasses may override
   }
 
   protected onRemoteAnswerApplied(_streamId: string): void {
@@ -588,11 +783,15 @@ export abstract class BaseClient extends Emitter<EventMap> {
       }
     };
     pc.oniceconnectionstatechange = () => {
-      this.log.info("ice state %s %s", streamId, pc.iceConnectionState);
-      this.emit("ice_connection_state_changed", { state: pc.iceConnectionState, streamId });
+      const state = pc.iceConnectionState;
+      this.log.info("ice state %s %s", streamId, state);
+      this.emit("ice_connection_state_changed", { state, streamId });
+      if (state === "connected" || state === "completed") {
+        this.onIceRecovered(streamId);
+        return;
+      }
       if (!this.autoReconnect) return;
       if (!this.activeStreams.has(streamId)) return;
-      const state = pc.iceConnectionState;
       if (state === "failed" || state === "closed") {
         this.reconnectIfRequired(streamId, 0, false);
       } else if (state === "disconnected") {
@@ -613,8 +812,8 @@ export abstract class BaseClient extends Emitter<EventMap> {
       const mappedId = typeof mid === "string" ? mapping[mid] : undefined;
       const trackId = mappedId || event.track.id;
       const payload = { stream, track: event.track, streamId, trackId };
-      this.emit("newTrackAvailable", payload as never);
-      this.emit("newStreamAvailable" as keyof EventMap, payload as never);
+      this.emit("newTrackAvailable", payload);
+      this.emit("newStreamAvailable", payload);
     };
 
     const existing = this.peers.get(streamId) ?? { pc };
@@ -653,7 +852,12 @@ export abstract class BaseClient extends Emitter<EventMap> {
           const view = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
           const token = view.getInt32(0, true);
           const total = view.getInt32(4, true);
-          this.rxChunks.set(token, { expected: total, received: 0, buffers: [] });
+          const now = Date.now();
+          // lazy sweep: drop reassembly state left behind by interrupted transfers
+          for (const [t, s] of this.rxChunks) {
+            if (now - s.ts > CHUNK_TTL_MS) this.rxChunks.delete(t);
+          }
+          this.rxChunks.set(token, { expected: total, received: 0, buffers: [], ts: now });
           return;
         }
         if (u8.byteLength >= 4) {
@@ -670,6 +874,7 @@ export abstract class BaseClient extends Emitter<EventMap> {
           }
           st.buffers.push(dataPart);
           st.received += dataPart.byteLength;
+          st.ts = Date.now();
           if (st.received >= st.expected) {
             const full = new Uint8Array(st.expected);
             let offset = 0;
@@ -751,69 +956,35 @@ export abstract class BaseClient extends Emitter<EventMap> {
   protected sendTakeConfiguration(streamId: string, type: RTCSdpType, sdp: string): void {
     const msg = { command: "takeConfiguration", streamId, type, sdp };
     this.sendCommand(msg);
-    if (type === "offer") {
-      this.emit("publish_started", { streamId });
-    }
+    // publish_started is emitted only when the server confirms the stream is live
   }
 
   protected async applyLocalTracks(): Promise<void> {
     const stream = this.media.getLocalStream();
     if (!stream) return;
     for (const ctx of this.peers.values()) {
+      // play peers receive only
+      if (ctx.mode !== "publish") continue;
       const senders = ctx.pc.getSenders();
-      const videoTracks = stream.getVideoTracks();
-      for (const track of videoTracks) {
-        let sender =
-          (track.kind === "video" ? ctx.videoSender : ctx.audioSender) ||
-          senders.find(s => s.track && s.track.kind === track.kind);
-        if (sender && sender.replaceTrack) {
-          try {
+      for (const track of stream.getTracks()) {
+        const key = track.kind === "video" ? "videoSender" : "audioSender";
+        const sender = ctx[key] || senders.find(s => s.track && s.track.kind === track.kind);
+        try {
+          if (sender && sender.replaceTrack) {
             await sender.replaceTrack(track);
-            if (track.kind === "video") ctx.videoSender = sender;
-            if (track.kind === "audio") ctx.audioSender = sender;
-          } catch (e) {
-            this.log.warn("replaceTrack failed", e);
+            ctx[key] = sender;
+          } else {
+            ctx[key] = ctx.pc.addTrack(track, stream);
           }
-        } else {
-          try {
-            sender = ctx.pc.addTrack(track, stream);
-            if (track.kind === "video") ctx.videoSender = sender;
-            if (track.kind === "audio") ctx.audioSender = sender;
-          } catch (e) {
-            this.log.warn("addTrack failed", e);
-          }
-        }
-      }
-      const audioTracks = stream.getAudioTracks();
-      for (const track of audioTracks) {
-        let sender = ctx.audioSender || senders.find(s => s.track && s.track.kind === "audio");
-        if (sender && sender.replaceTrack) {
-          try {
-            await sender.replaceTrack(track);
-            ctx.audioSender = sender;
-          } catch (e) {
-            this.log.warn("replaceTrack failed", e);
-          }
-        } else {
-          try {
-            sender = ctx.pc.addTrack(track, stream);
-            ctx.audioSender = sender;
-          } catch (e) {
-            this.log.warn("addTrack failed", e);
-          }
+        } catch (e) {
+          this.log.warn("applying local track failed", e);
         }
       }
     }
   }
 
   protected takeConfiguration(obj: Record<string, unknown>): void {
-    const payload = obj as {
-      streamId: string;
-      sdp: string;
-      type: RTCSdpType;
-      idMapping?: Record<string, string>;
-      streamTrackIds?: Record<string, string>;
-    };
+    const payload = obj as unknown as TakeConfigurationPayload;
     const { streamId, sdp, type } = payload;
 
     this.log.debug("takeConfiguration %s %s", streamId, type);
@@ -858,12 +1029,7 @@ export abstract class BaseClient extends Emitter<EventMap> {
   }
 
   protected takeCandidate(obj: Record<string, unknown>): void {
-    const { streamId, label, id, candidate } = obj as {
-      streamId: string;
-      label: number | null;
-      id?: string;
-      candidate: string;
-    };
+    const { streamId, label, id, candidate } = obj as unknown as TakeCandidatePayload;
     this.log.debug("takeCandidate %s", streamId);
 
     const ice: RTCIceCandidateInit = { sdpMLineIndex: label ?? undefined, sdpMid: id, candidate };
@@ -885,9 +1051,12 @@ export abstract class BaseClient extends Emitter<EventMap> {
   private handleTransportEvent(info: string, obj?: unknown): void {
     if (info === "initialized") {
       this.isReady = true;
+      this.socketAttempts = 0;
+      const reopened = this.wasOpened;
+      this.wasOpened = true;
       this.log.info("adaptor initialized");
 
-      for (const init of BaseClient.pluginInitMethods) {
+      for (const init of reopened ? [] : BaseClient.pluginInitMethods) {
         try {
           init(this);
         } catch (e) {
@@ -896,6 +1065,14 @@ export abstract class BaseClient extends Emitter<EventMap> {
       }
 
       this.onInitialized();
+      // emitted last so subclass onInitialized() runs before ready() waiters
+      this.emit("initialized", undefined);
+      this.settleReady();
+      // the server dropped our streams with the old socket
+      if (reopened) {
+        for (const streamId of this.activeStreams.keys())
+          this.reconnectIfRequired(streamId, 0, true);
+      }
       return;
     } else if (info === "start") {
       const { streamId } = obj as { streamId: string };
@@ -906,12 +1083,8 @@ export abstract class BaseClient extends Emitter<EventMap> {
     } else if (info === "takeCandidate") {
       this.takeCandidate(obj as Record<string, unknown>);
     } else if (info === "iceServerConfig") {
-      const cfg = obj as {
-        stunServerUri?: string;
-        turnServerUsername?: string;
-        turnServerCredential?: string;
-      };
-      if (cfg.stunServerUri) {
+      const cfg = obj as IceServerConfigPayload;
+      if (cfg.stunServerUri && !this.userIceServers) {
         if (cfg.stunServerUri.startsWith("turn:")) {
           this.peerConfig.iceServers = [
             { urls: "stun:stun1.l.google.com:19302" },
@@ -929,61 +1102,114 @@ export abstract class BaseClient extends Emitter<EventMap> {
     } else if (info === "stop") {
       const { streamId } = obj as { streamId: string };
       this.log.info("stop received for %s", streamId);
-      this.stop(streamId);
+      this.endStream(streamId, false);
+    } else if (info === "roomInformation") {
+      // arrives as a top-level command, not as a notification definition
+      this.emit("room_information", obj as RoomInformation);
+    } else if (info === "streamInformation") {
+      this.emit("stream_information", obj as StreamInformation);
+    } else if (info === "trackList") {
+      this.emit("track_list", obj as TrackList);
     } else if (info === "notification") {
-      const payload = obj as Record<string, unknown>;
-      const def = (payload.definition as string) || "";
-      const streamId = (payload.streamId as string) || "";
+      const payload = obj as NotificationPayload;
+      const def = payload.definition || "";
+      const streamId = payload.streamId || "";
 
       if (def === "publish_started") this.emit("publish_started", { streamId });
-      if (def === "publish_finished") this.emit("publish_finished", { streamId });
       if (def === "play_started") this.emit("play_started", { streamId });
-      if (def === "play_finished") this.emit("play_finished", { streamId });
-      if (def === "subscriberCount") this.emit("subscriber_count" as keyof EventMap, obj as never);
-      if (def === "subscriberList") this.emit("subscriber_list" as keyof EventMap, obj as never);
-      if (def === "roomInformation") this.emit("room_information" as keyof EventMap, obj as never);
-      if (def === "broadcastObject") this.emit("broadcast_object" as keyof EventMap, obj as never);
-      if (def === "videoTrackAssignmentList")
-        this.emit("video_track_assignments" as keyof EventMap, obj as never);
-      if (def === "streamInformation")
-        this.emit("stream_information" as keyof EventMap, obj as never);
-      if (def === "trackList") this.emit("track_list" as keyof EventMap, obj as never);
-      if (def === "subtrackList") this.emit("subtrack_list" as keyof EventMap, obj as never);
-      if (def === "subtrackCount") this.emit("subtrack_count" as keyof EventMap, obj as never);
-      if (def === "joinedTheRoom") this.emit("room_joined" as keyof EventMap, obj as never);
-      if (def === "leavedTheRoom") this.emit("room_left" as keyof EventMap, obj as never);
-      if (def) this.emit(`notification:${def}` as keyof EventMap, obj as never);
+      // finished events may already have been emitted locally by stop(); a recovery hides them
+      const recovering = this.reconnectInFlight.has(streamId);
+      if (def === "publish_finished" && !recovering && !this.consumeLocallyFinished(streamId)) {
+        this.emit("publish_finished", { streamId });
+      }
+      if (def === "play_finished" && !recovering && !this.consumeLocallyFinished(streamId)) {
+        this.emit("play_finished", { streamId });
+      }
+      if (def === "subscriberCount") this.emit("subscriber_count", obj as SubscriberCount);
+      if (def === "subscriberList") this.emit("subscriber_list", obj as SubscriberList);
+      if (def === "broadcastObject") this.emit("broadcast_object", obj as BroadcastObject);
+      if (def === "subtrackList") this.emit("subtrack_list", obj as SubtrackList);
+      if (def === "subtrackCount") this.emit("subtrack_count", obj as SubtrackCount);
+      if (def === "joinedTheRoom") this.emit("room_joined", obj as RoomJoined);
+      // server constant is leavedFromRoom; the older spelling is accepted defensively
+      if (def === "leavedFromRoom" || def === "leavedTheRoom") {
+        this.emit("room_left", obj as RoomLeft);
+      }
+      if (def) this.emit(`notification:${def}`, payload);
 
       this.onNotification(payload);
     } else if (info === "closed") {
-      this.emit("closed", obj as never);
+      this.onSocketLost(obj);
       return;
     } else if (info === "server_will_stop") {
-      this.emit("server_will_stop", obj as never);
+      this.emit("server_will_stop", obj);
+      // v1 parity: drop the socket, the reconnect loop brings it back
+      this.ws?.close();
+      this.onSocketLost(undefined);
       return;
     }
 
     this.onTransportEvent(info, obj);
-    this.emit(info as keyof EventMap, obj as never);
+    this.emitServerCommand(info, obj);
+  }
+
+  /**
+   * Re-emit a transport frame under its own name. Known commands are typed in EventMap, but the
+   * server may send commands this SDK does not model, so the key cannot be checked statically.
+   */
+  private emitServerCommand(command: string, payload: unknown): void {
+    (this.emit as (event: string, payload: unknown) => void)(command, payload);
+  }
+
+  /** Socket gone without close(): fail ready() waiters, tell the app, reconnect with backoff. */
+  private onSocketLost(ev: unknown): void {
+    this.isReady = false;
+    this.settleReady(new Error("WebSocketNotConnected"));
+    this.emit("closed", ev);
+    if (!this.autoReconnect || this.closed || this.socketTimer) return;
+    this.socketTimer = setTimeout(() => {
+      this.socketTimer = null;
+      this.ws?.connect();
+    }, this.computeNextDelay(this.socketAttempts++));
+  }
+
+  /** ICE reached a healthy state: drop any scheduled teardown and close out a recovery. */
+  private onIceRecovered(streamId: string): void {
+    this.cancelReconnect(streamId);
+    this.reconnectAttempts.delete(streamId);
+    if (this.reconnectInFlight.delete(streamId)) {
+      this.log.info("stream %s recovered", streamId);
+      this.emit("reconnected", { streamId });
+    }
   }
 
   private reconnectIfRequired(streamId: string, delayMs = 3000, forceReconnect = false): void {
     if (!this.autoReconnect) return;
     if (!this.activeStreams.has(streamId)) return;
-    if (delayMs <= 0) delayMs = this.reconnectConfig.baseMs;
-    if (this.reconnectTimers.has(streamId)) return;
+    if (forceReconnect) this.cancelReconnect(streamId);
+    else if (this.reconnectTimers.has(streamId)) return;
     const now = Date.now();
     const last = this.lastReconnectAt.get(streamId) ?? 0;
+    // the caller's delay is a floor (disconnected waits longer than failed); backoff grows on top
+    let floor = delayMs;
     if (!forceReconnect && now - last < 1000) {
-      delayMs = Math.max(delayMs, 1000);
+      floor = Math.max(floor, 1000);
     }
-    const mode = this.activeStreams.get(streamId)?.mode;
+    // one attempt event per recovery; watchdog re-arms stay silent
+    const mode = this.reconnectInFlight.has(streamId)
+      ? undefined
+      : this.activeStreams.get(streamId)?.mode;
     if (mode === "publish") {
-      this.emit("reconnection_attempt_for_publisher" as keyof EventMap, { streamId } as never);
+      this.emit("reconnection_attempt_for_publisher", { streamId });
     } else if (mode === "play") {
-      this.emit("reconnection_attempt_for_player" as keyof EventMap, { streamId } as never);
+      this.emit("reconnection_attempt_for_player", { streamId });
     }
-    const nextDelay = this.computeNextDelay(delayMs);
+    this.reconnectInFlight.add(streamId);
+    const nextDelay = Math.max(
+      floor,
+      this.computeNextDelay(this.reconnectAttempts.get(streamId) ?? 0)
+    );
+    this.reconnectAttempts.set(streamId, (this.reconnectAttempts.get(streamId) ?? 0) + 1);
     const timer = setTimeout(() => {
       this.reconnectTimers.delete(streamId);
       this.tryAgain(streamId, forceReconnect);
@@ -991,12 +1217,10 @@ export abstract class BaseClient extends Emitter<EventMap> {
     this.reconnectTimers.set(streamId, timer);
   }
 
-  private computeNextDelay(lastDelay: number): number {
+  private computeNextDelay(attempts: number): number {
     const { backoff, baseMs, maxMs, jitter } = this.reconnectConfig;
     let next =
-      backoff === "exp"
-        ? Math.min(maxMs, Math.max(baseMs, lastDelay * 2))
-        : Math.min(maxMs, baseMs);
+      backoff === "exp" ? Math.min(maxMs, baseMs * Math.pow(2, attempts)) : Math.min(maxMs, baseMs);
     if (jitter > 0) {
       const rand = 1 + (Math.random() * 2 - 1) * jitter;
       next = Math.max(0, Math.floor(next * rand));
@@ -1005,19 +1229,35 @@ export abstract class BaseClient extends Emitter<EventMap> {
   }
 
   private tryAgain(streamId: string, forceReconnect: boolean): void {
-    const active = this.activeStreams.get(streamId);
-    if (!active) return;
+    if (!this.activeStreams.has(streamId)) return;
+    // socket down: every active stream is restarted once it is back
+    if (!this.ws?.isConnected()) return;
+    // v1 parity (webrtc_adaptor.js:746): never tear down a stream that healed or is still negotiating;
+    // no peer yet counts as unhealthy
+    const state = this.peers.get(streamId)?.pc.iceConnectionState;
+    if (!forceReconnect && (state === "checking" || state === "connected" || state === "completed")) {
+      this.log.info("skipping reconnect for %s, ice state is %s", streamId, state);
+      return;
+    }
     this.lastReconnectAt.set(streamId, Date.now());
     if (forceReconnect) {
       this.log.info("Force reconnect requested for %s", streamId);
     }
-    try {
-      this.stop(streamId);
-    } catch (e) {
-      this.log.warn("stop during reconnect failed", e);
-    }
-    setTimeout(() => {
-      this.restartStream(streamId, active);
-    }, 500);
+    // recovery teardown: unlike stop(), the stream stays active and the app is not told
+    this.closePeer(streamId);
+    this.sendCommand({ command: "stop", streamId });
+    this.reconnectInFlight.add(streamId);
+    this.cancelRestart(streamId);
+    this.restartTimers.set(
+      streamId,
+      setTimeout(() => {
+        this.restartTimers.delete(streamId);
+        const info = this.activeStreams.get(streamId);
+        if (!info) return;
+        this.restartStream(streamId, info);
+        // v1 parity: re-arm after every restart until ICE connects
+        this.reconnectIfRequired(streamId, 3000);
+      }, 500)
+    );
   }
 }

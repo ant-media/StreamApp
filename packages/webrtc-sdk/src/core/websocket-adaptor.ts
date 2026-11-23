@@ -9,6 +9,7 @@ import type { EventMap } from "./events.js";
 export interface IWebSocketAdaptor {
   isConnected(): boolean;
   isConnecting(): boolean;
+  connect(): void;
   send(text: string): void;
   close(): void;
 }
@@ -17,8 +18,7 @@ export interface IWebSocketAdaptor {
  * Configuration options for {@link WebSocketAdaptor}.
  */
 export interface WebSocketAdaptorOptions {
-  websocketURL?: string;
-  httpEndpointUrl?: string;
+  websocketURL: string;
   webrtcadaptor: { notifyEventListeners: (info: string, obj?: unknown) => void };
   debug?: boolean | LogLevel;
 }
@@ -29,8 +29,6 @@ export interface WebSocketAdaptorOptions {
  */
 export class WebSocketAdaptor extends Emitter<EventMap> implements IWebSocketAdaptor {
   private ws?: WebSocket;
-  private connecting = false;
-  private connected = false;
   private opts: WebSocketAdaptorOptions;
   private log: Logger;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
@@ -44,9 +42,7 @@ export class WebSocketAdaptor extends Emitter<EventMap> implements IWebSocketAda
     this.log = new Logger(
       typeof opts.debug === "string" ? opts.debug : opts.debug ? "debug" : "info"
     );
-    if (opts.websocketURL || opts.httpEndpointUrl) {
-      this.init();
-    }
+    this.connect();
   }
 
   private startPing(): void {
@@ -63,17 +59,14 @@ export class WebSocketAdaptor extends Emitter<EventMap> implements IWebSocketAda
     }
   }
 
-  private init(): void {
-    if (!this.opts.websocketURL) return;
-    this.connecting = true;
-    this.connected = false;
+  /** Open a socket unless one is already connecting or open. */
+  connect(): void {
+    if (this.isConnected() || this.isConnecting()) return;
     this.log.info("connecting to websocket %s", this.opts.websocketURL);
     const ws = new WebSocket(this.opts.websocketURL);
     this.ws = ws;
 
     ws.onopen = () => {
-      this.connected = true;
-      this.connecting = false;
       this.log.info("websocket connected");
       this.startPing();
       this.opts.webrtcadaptor.notifyEventListeners("initialized");
@@ -92,8 +85,6 @@ export class WebSocketAdaptor extends Emitter<EventMap> implements IWebSocketAda
     };
 
     ws.onerror = e => {
-      this.connected = false;
-      this.connecting = false;
       this.clearPing();
       this.log.error("websocket error", e);
       this.opts.webrtcadaptor.notifyEventListeners("error", {
@@ -103,8 +94,6 @@ export class WebSocketAdaptor extends Emitter<EventMap> implements IWebSocketAda
     };
 
     ws.onclose = ev => {
-      this.connected = false;
-      this.connecting = false;
       this.clearPing();
       this.log.warn("websocket closed");
       this.opts.webrtcadaptor.notifyEventListeners("closed", ev);
@@ -112,11 +101,11 @@ export class WebSocketAdaptor extends Emitter<EventMap> implements IWebSocketAda
   }
 
   isConnected(): boolean {
-    return this.connected;
+    return this.ws?.readyState === WebSocket.OPEN;
   }
 
   isConnecting(): boolean {
-    return this.connecting;
+    return this.ws?.readyState === WebSocket.CONNECTING;
   }
 
   send(text: string): void {
@@ -135,8 +124,13 @@ export class WebSocketAdaptor extends Emitter<EventMap> implements IWebSocketAda
     this.ws.send(text);
   }
 
+  /** User-initiated close: the socket is detached first, so no closed/error event follows. */
   close(): void {
     this.clearPing();
-    this.ws?.close();
+    const ws = this.ws;
+    if (!ws) return;
+    this.ws = undefined;
+    ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
+    ws.close();
   }
 }

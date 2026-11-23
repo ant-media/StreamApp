@@ -55,6 +55,10 @@
       "to": "./src/main/webapp/v2/js/"
     },
     {
+      "from": "./dist/es/loglevel.min.js",
+      "to": "./src/main/webapp/v2/js/"
+    },
+    {
       "from": "./src/main/webapp/js/external/**/*",
       "to": "./src/main/webapp/v2/js/external/"
     },

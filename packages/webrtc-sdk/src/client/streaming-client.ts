@@ -24,7 +24,7 @@ export class StreamingClient extends BaseClient {
   }
 
   protected override onInitialized(): void {
-    this.sendCommand({ command: "getIceServerConfig" });
+    if (!this.userIceServers) this.sendCommand({ command: "getIceServerConfig" });
   }
 
   /**
@@ -63,7 +63,7 @@ export class StreamingClient extends BaseClient {
    * Publish a simple single-track stream.
    */
   async publish(streamId: string, token?: string): Promise<void> {
-    await this.ready();
+    await this.readyToPublish();
     this.log.info("publish %s", streamId);
     this.trackActiveStream(streamId, { mode: "publish", token });
 
@@ -88,9 +88,6 @@ export class StreamingClient extends BaseClient {
     this.log.info("play %s", streamId);
     this.trackActiveStream(streamId, { mode: "play", token });
 
-    const pc = this.createPeer(streamId, "play");
-    pc.ondatachannel = ev => this.setupDataChannel(streamId, ev.channel);
-
     this.sendCommand({
       command: "play",
       streamId,
@@ -112,9 +109,6 @@ export class StreamingClient extends BaseClient {
     await this.ready();
     this.log.info("playSelective %s", opts.streamId);
     this.trackActiveStream(opts.streamId, { mode: "play", token: opts.token });
-
-    const pc = this.createPeer(opts.streamId);
-    pc.ondatachannel = ev => this.setupDataChannel(opts.streamId, ev.channel);
 
     this.sendCommand({
       command: "play",
@@ -162,10 +156,7 @@ export class StreamingClient extends BaseClient {
           (payload.state === "connected" || payload.state === "completed")
         ) {
           cleanup();
-          resolve({
-            streamId: options.streamId,
-            state: payload.state as "connected" | "completed",
-          });
+          resolve({ streamId: options.streamId, state: payload.state });
         }
       };
       const onPlayStarted = (payload: EventMap["play_started"]) => {

@@ -192,6 +192,7 @@
             websocketURL,
             onlyDataChannel: true,
           });
+          window.adaptor = client;
 
           client.on("initialized", () => log("initialized"));
           client.on("data_channel_opened", () => {

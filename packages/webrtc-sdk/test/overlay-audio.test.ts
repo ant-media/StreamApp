@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { WebRTCClient } from '../src/core/webrtc-client.js';
+import { StreamingClient } from '../src/client/streaming-client.js';
 
 // Minimal DOM/media mocks
 class MockTrack {
@@ -46,8 +46,7 @@ describe('overlay and audio utilities', () => {
     const getDisplayMedia = vi.fn(async () => {
       return new MockStream([new MockTrack('video') as unknown as MediaStreamTrack]) as unknown as MediaStream;
     });
-    // @ts-expect-error mock
-    global.navigator = Object.defineProperty(global, 'navigator', {
+    Object.defineProperty(globalThis, 'navigator', {
       value: {
         mediaDevices: {
           getUserMedia,
@@ -57,6 +56,34 @@ describe('overlay and audio utilities', () => {
       },
       configurable: true,
     });
+
+    // @ts-expect-error mock
+    global.MediaStream = MockStream;
+
+    // canvas composition / preview elements used by the overlay path
+    global.document = {
+      createElement: (tag: string) =>
+        tag === 'canvas'
+          ? {
+              width: 0,
+              height: 0,
+              getContext: () => ({ fillStyle: '', fillRect: vi.fn(), drawImage: vi.fn() }),
+              captureStream: () => new MockStream([new MockTrack('video') as unknown as MediaStreamTrack]),
+            }
+          : { srcObject: null, muted: false, videoWidth: 0, videoHeight: 0, play: async () => {} },
+    } as unknown as Document;
+
+    // @ts-expect-error mock
+    global.AudioContext = vi.fn(() => ({
+      createMediaStreamSource: vi.fn(() => ({ connect: vi.fn() })),
+      createAnalyser: vi.fn(() => ({
+        fftSize: 256,
+        frequencyBinCount: 128,
+        getByteTimeDomainData: (d: Uint8Array) => d.fill(128),
+        connect: vi.fn(),
+        disconnect: vi.fn(),
+      })),
+    }));
 
     // @ts-expect-error mock
     global.WebSocket = vi.fn(() => ({
@@ -69,7 +96,7 @@ describe('overlay and audio utilities', () => {
 
   it('starts and stops screen+camera overlay without throwing', async () => {
     const local = { srcObject: null } as unknown as HTMLVideoElement;
-    const sdk = new WebRTCClient({ websocketURL: 'ws://x', localVideo: local, mediaConstraints: { audio: true, video: true } });
+    const sdk = new StreamingClient({ websocketURL: 'ws://x', localVideo: local, mediaConstraints: { audio: true, video: true } });
     // we don’t exercise ws init here
     await sdk['media'].initLocalStream();
     await expect(sdk.startScreenWithCameraOverlay()).resolves.toBeUndefined();
@@ -78,7 +105,7 @@ describe('overlay and audio utilities', () => {
 
   it('enables and disables audio level meter', async () => {
     const local = { srcObject: null } as unknown as HTMLVideoElement;
-    const sdk = new WebRTCClient({ websocketURL: 'ws://x', localVideo: local, mediaConstraints: { audio: true, video: true } });
+    const sdk = new StreamingClient({ websocketURL: 'ws://x', localVideo: local, mediaConstraints: { audio: true, video: true } });
     await sdk['media'].initLocalStream();
     let last = 0;
     await expect(sdk.enableAudioLevelForLocalStream(v => { last = v; }, 50)).resolves.toBeUndefined();

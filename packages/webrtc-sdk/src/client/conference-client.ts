@@ -42,7 +42,7 @@ export class ConferenceClient extends BaseClient {
   }
 
   protected override onInitialized(): void {
-    this.sendCommand({ command: "getIceServerConfig" });
+    if (!this.userIceServers) this.sendCommand({ command: "getIceServerConfig" });
   }
 
   /**
@@ -51,7 +51,7 @@ export class ConferenceClient extends BaseClient {
    *             `metaData` may include user state (e.g., camera/mic status) as JSON.
    */
   async publish(opts: ConferencePublishOptions): Promise<void> {
-    await this.ready();
+    await this.readyToPublish();
     this.trackActiveStream(opts.streamId, {
       mode: "publish",
       token: opts.token,
@@ -101,8 +101,6 @@ export class ConferenceClient extends BaseClient {
       disableTracksByDefault: opts.disableTracksByDefault,
     });
     if (opts.roomId) this.currentRoom = opts.roomId;
-    const pc = this.createPeer(opts.streamId, "play");
-    pc.ondatachannel = ev => this.setupDataChannel(opts.streamId, ev.channel);
     this.sendCommand({
       command: "play",
       streamId: opts.streamId,
@@ -130,7 +128,6 @@ export class ConferenceClient extends BaseClient {
       token: opts.token,
       roomId: opts.roomId ?? opts.streamId,
     });
-    this.createPeer(opts.streamId, "play");
     this.sendCommand({
       command: "play",
       streamId: opts.streamId,
@@ -275,6 +272,14 @@ export class ConferenceClient extends BaseClient {
   async requestVideoTrackAssignments(streamId: string): Promise<void> {
     await this.ready();
     this.sendCommand({ command: "getVideoTrackAssignmentsCommand", streamId });
+  }
+
+  /**
+   * Assign/unassign a specific video track under a main track (e.g. pin a participant).
+   */
+  async assignVideoTrack(streamId: string, videoTrackId: string, enabled: boolean): Promise<void> {
+    await this.ready();
+    this.sendCommand({ command: "assignVideoTrackCommand", streamId, videoTrackId, enabled });
   }
 
   /**
@@ -430,23 +435,6 @@ export class ConferenceClient extends BaseClient {
    */
   updateStreamMetaData(streamId: string, metaData: unknown): void {
     this.sendCommand({ command: "updateStreamMetaData", streamId, metaData });
-  }
-
-  protected override onTransportEvent(info: string, obj?: unknown): void {
-    if (info === "notification") {
-      const payload = obj as Record<string, unknown> | undefined;
-      const def = (payload?.definition as string) || "";
-      if (def === "roomInformation") this.emit("room_information", obj as never);
-      if (def === "joinedTheRoom") this.emit("room_joined", obj as never);
-      if (def === "leavedTheRoom") this.emit("room_left", obj as never);
-      if (def === "videoTrackAssignmentList") this.emit("video_track_assignments", obj as never);
-      if (def === "subscriberList") this.emit("subscriber_list", obj as never);
-      if (def === "subscriberCount") this.emit("subscriber_count", obj as never);
-      if (def === "trackList") this.emit("track_list", obj as never);
-      if (def === "subtrackList") this.emit("subtrack_list", obj as never);
-      if (def === "subtrackCount") this.emit("subtrack_count", obj as never);
-    }
-    super.onTransportEvent(info, obj);
   }
 
   protected override restartStream(streamId: string, info: ActiveStreamInfo): void {

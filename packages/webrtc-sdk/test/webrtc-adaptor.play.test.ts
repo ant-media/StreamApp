@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { WebRTCClient } from '../src/core/webrtc-client.js';
+import { StreamingClient } from '../src/client/streaming-client.js';
 
 if (typeof (global as any).MediaStream === 'undefined') {
   (global as any).MediaStream = class {} as any;
@@ -24,20 +24,20 @@ class MockPC {
 (global as any).RTCSessionDescription = function (x: any) { return x; };
 
 
-describe('WebRTCClient play flow', () => {
+describe('StreamingClient play flow', () => {
   it('answers on server offer', async () => {
     const sent: any[] = [];
-    const adaptor = new WebRTCClient({ websocketURL: 'wss://x', isPlayMode: true });
+    const adaptor = new StreamingClient({ websocketURL: 'wss://x', isPlayMode: true });
     // @ts-ignore
     adaptor['ws'] = { send: (t: string) => sent.push(JSON.parse(t)) } as any;
     // @ts-ignore
-    adaptor['notify']('initialized', undefined as any);
+    adaptor['handleTransportEvent']('initialized', undefined as any);
 
     await adaptor.play('v1');
 
     // server sends offer
     // @ts-ignore
-    adaptor['notify']('takeConfiguration', { streamId: 'v1', sdp: 'v=0\n', type: 'offer' } as any);
+    adaptor['handleTransportEvent']('takeConfiguration', { streamId: 'v1', sdp: 'v=0\n', type: 'offer' } as any);
     await new Promise((r) => setTimeout(r, 0));
 
     // next should send takeConfiguration answer

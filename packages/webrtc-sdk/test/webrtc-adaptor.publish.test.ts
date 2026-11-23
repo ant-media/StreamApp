@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { WebRTCClient } from '../src/core/webrtc-client.js';
+import { StreamingClient } from '../src/client/streaming-client.js';
 
 // Provide MediaStream in Node if missing
 if (typeof (global as any).MediaStream === 'undefined') {
@@ -42,16 +42,16 @@ class MockPC {
 
 // Mock WebSocketAdaptor inside instance by monkey patching send
 
-describe('WebRTCClient publish flow', () => {
+describe('StreamingClient publish flow', () => {
   it('sends publish then takeConfiguration after start', async () => {
     const sent: any[] = [];
-    const adaptor = new WebRTCClient({ websocketURL: 'wss://x', isPlayMode: false, mediaConstraints: { video: false, audio: false } });
+    const adaptor = new StreamingClient({ websocketURL: 'wss://x', isPlayMode: false, mediaConstraints: { video: false, audio: false } });
     // @ts-ignore access private
     adaptor['ws'] = { send: (t: string) => sent.push(JSON.parse(t)) } as any;
 
     // Simulate initialized
     // @ts-ignore
-    adaptor['notify']('initialized', undefined as any);
+    adaptor['handleTransportEvent']('initialized', undefined as any);
 
     await adaptor.publish('s1');
     // find first publish ignoring the initial getIceServerConfig
@@ -61,7 +61,7 @@ describe('WebRTCClient publish flow', () => {
 
     // Simulate server start
     // @ts-ignore
-    adaptor['notify']('start', { streamId: 's1' } as any);
+    adaptor['handleTransportEvent']('start', { streamId: 's1' } as any);
 
     // wait a tick for async offer path
     await new Promise((r) => setTimeout(r, 0));

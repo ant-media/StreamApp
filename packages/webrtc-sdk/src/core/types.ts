@@ -9,10 +9,8 @@ export type Role = "publisher" | "viewer";
  * Common configuration shared across client implementations.
  */
 export interface BaseClientOptions {
-  /** WebSocket signaling URL (e.g. wss://host:5443/App/websocket) */
-  websocketURL?: string;
-  /** HTTP REST endpoint of Ant Media (used as fallback by signaling layer) */
-  httpEndpointUrl?: string;
+  /** WebSocket signaling URL (e.g. wss://host:5443/App/websocket); required */
+  websocketURL: string;
   /** If true, initializes in play-only mode and skips getUserMedia */
   isPlayMode?: boolean;
   /** If true, creates data-only sessions without capturing audio/video locally */
@@ -38,11 +36,11 @@ export interface BaseClientOptions {
   };
   /** If true, sanitize string data-channel messages by escaping HTML brackets */
   sanitizeDataChannelStrings?: boolean;
+  /** Configuration for every peer connection; its iceServers are not replaced by the server's */
+  peerConnectionConfig?: RTCConfiguration;
 }
 
-/**
- * Options to configure {@link WebRTCClient}.
- */
+/** @deprecated Use StreamingClientOptions */
 export interface WebRTCClientOptions extends BaseClientOptions {}
 
 export interface StreamingClientOptions extends BaseClientOptions {}

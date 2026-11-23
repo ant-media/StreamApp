@@ -1,10 +1,15 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi, afterEach } from 'vitest';
 import { WebSocketAdaptor } from '../src/core/websocket-adaptor.js';
 
 // Test ping without creating a real WebSocket
 
 describe('websocket ping', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it('sends periodic ping after startPing', async () => {
+    vi.useFakeTimers();
     const sends: any[] = [];
     const wsa = new WebSocketAdaptor({ webrtcadaptor: { notifyEventListeners: () => {} } } as any);
     // @ts-ignore private
@@ -14,10 +19,15 @@ describe('websocket ping', () => {
     // @ts-ignore private
     wsa['startPing']();
 
-    await new Promise((r) => setTimeout(r, 3100));
+    await vi.advanceTimersByTimeAsync(3100);
     // @ts-ignore private
     wsa['clearPing']();
 
     expect(sends.find((m) => m.command === 'ping')).toBeTruthy();
+
+    // and it stops once cleared
+    const countAfterClear = sends.length;
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(sends.length).toBe(countAfterClear);
   });
 });

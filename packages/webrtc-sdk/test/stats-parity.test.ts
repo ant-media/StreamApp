@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { WebRTCClient } from '../src/core/webrtc-client.js';
+import { StreamingClient } from '../src/client/streaming-client.js';
 
 if (typeof (global as any).MediaStream === 'undefined') {
   (global as any).MediaStream = class {} as any;
@@ -22,9 +22,9 @@ class MockPC {
 
 describe('stats parity', () => {
   it('collects extended fields similar to v1', async () => {
-    const adaptor = new WebRTCClient({ websocketURL: 'wss://x', isPlayMode: true });
+    const adaptor = new StreamingClient({ websocketURL: 'wss://x', isPlayMode: true });
     // @ts-ignore
-    adaptor['notify']('initialized', undefined as any);
+    adaptor['handleTransportEvent']('initialized', undefined as any);
     // @ts-ignore
     adaptor['peers'].set('s1', { pc: new RTCPeerConnection() as any });
     const ps = await adaptor.getStats('s1');
