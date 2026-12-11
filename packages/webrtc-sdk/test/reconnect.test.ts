@@ -54,9 +54,19 @@ class MockPC {
   oniceconnectionstatechange: (() => void) | null = null;
   ontrack: ((ev: any) => void) | null = null;
   ondatachannel: ((ev: any) => void) | null = null;
+  senders: Array<{ track: unknown; params: any; getParameters(): any; setParameters(p: any): Promise<void> }> = [];
   constructor() { MockPC.instances.push(this); }
-  getSenders() { return []; }
-  addTrack() {}
+  getSenders() { return this.senders; }
+  addTrack(track: unknown) {
+    const sender = {
+      track,
+      params: { encodings: [{}] } as any,
+      getParameters() { return this.params; },
+      async setParameters(p: any) { this.params = p; },
+    };
+    this.senders.push(sender);
+    return sender;
+  }
   createDataChannel() { return { send: vi.fn(), addEventListener: vi.fn(), removeEventListener: vi.fn() }; }
   async createOffer() { return { type: 'offer' as const, sdp: 'v=0\n' }; }
   async createAnswer() { return { type: 'answer' as const, sdp: 'v=0\n' }; }
@@ -90,9 +100,9 @@ function setIce(client: WebRTCClient, streamId: string, state: string) {
   ctx.pc.oniceconnectionstatechange?.();
 }
 
-/** Data-only publish + server "start" and publish_started: a live session with a peer connection. */
-async function publishAndStart(client: WebRTCClient, ws: MockWebSocket, streamId: string) {
-  const live = client.publish(streamId, { dataOnly: true }).ready();
+/** Publish (data-only by default) + server "start" and publish_started: a live session with a peer connection. */
+async function publishAndStart(client: WebRTCClient, ws: MockWebSocket, streamId: string, options = { dataOnly: true }) {
+  const live = client.publish(streamId, options).ready();
   await vi.advanceTimersByTimeAsync(0);
   ws.serverSend({ command: 'start', streamId });
   ws.serverSend({ command: 'notification', definition: 'publish_started', streamId });
@@ -358,6 +368,57 @@ describe('websocket reconnect', () => {
     client.close();
   });
 
+  it('socket loss announces the recovery of each live stream at once, and only once', async () => {
+    const { client, ws } = await makeClient();
+    const session = await publishAndStart(client, ws, 'p1');
+    setIce(client, 'p1', 'connected');
+    const starting = client.publish('p2', { dataOnly: true });
+    await vi.advanceTimersByTimeAsync(0);
+    const events: string[] = [];
+    session.on('reconnection_attempt_for_publisher', () => events.push(`attempt:${session.state}`));
+    session.on('reconnected', () => events.push(`reconnected:${session.state}`));
+    starting.on('reconnection_attempt_for_publisher', () => events.push('attempt:p2'));
+
+    ws.drop();
+    expect(events).toEqual(['attempt:reconnecting']);
+    // a start in flight fails with the socket, as before
+    await expect(starting.ready()).rejects.toMatchObject({ code: 'WebSocketNotConnected' });
+
+    await vi.advanceTimersByTimeAsync(500);
+    lastWs().open();
+    await vi.advanceTimersByTimeAsync(1000);
+    lastWs().serverSend({ command: 'start', streamId: 'p1' });
+    await vi.advanceTimersByTimeAsync(0);
+    setIce(client, 'p1', 'connected');
+    expect(events).toEqual(['attempt:reconnecting', 'reconnected:live']);
+    client.close();
+  });
+
+  it('abandons a connection attempt that has not opened in 10 seconds, and retries', async () => {
+    const client = new WebRTCClient({
+      websocketURL: 'wss://x',
+      reconnectConfig: { backoff: 'exp', baseMs: 500, maxMs: 8000, jitter: 0 },
+    });
+    let outcome: string | undefined;
+    client.ready().then(() => (outcome = 'open'), e => (outcome = e.code));
+    const closed = vi.fn();
+    client.on('closed', closed);
+
+    await vi.advanceTimersByTimeAsync(9_999);
+    expect(outcome).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(outcome).toBe('WebSocketNotConnected');
+    expect(closed).toHaveBeenCalledTimes(1);
+    expect(MockWebSocket.instances[0].readyState).toBe(MockWebSocket.CLOSED);
+
+    await vi.advanceTimersByTimeAsync(500);
+    expect(MockWebSocket.instances).toHaveLength(2);
+    lastWs().open();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(closed).toHaveBeenCalledTimes(1);
+    client.close();
+  });
+
   it('close() while a reconnect is scheduled leaves no timer behind', async () => {
     const { client, ws } = await makeClient();
     await publishAndStart(client, ws, 's1');
@@ -376,7 +437,8 @@ describe('websocket reconnect', () => {
     client.on('server_will_stop', () => events.push('server_will_stop'));
     client.on('closed', () => events.push('closed'));
 
-    ws.serverSend({ command: 'server_will_stop' });
+    // sendServerWillCloseMessage: a notification definition, not a command
+    ws.serverSend({ command: 'notification', definition: 'server_will_stop' });
     expect(events).toEqual(['server_will_stop', 'closed']);
     expect(ws.readyState).toBe(MockWebSocket.CLOSED);
 
@@ -465,6 +527,42 @@ describe('websocket reconnect', () => {
     client.close();
   });
 
+  /** A live publish of one video track, sent by a sender whose parameters the test reads. */
+  async function publishVideo(client: WebRTCClient, ws: MockWebSocket) {
+    const video = { kind: 'video' };
+    const stream = { getTracks: () => [video], getVideoTracks: () => [video], getAudioTracks: () => [] };
+    vi.spyOn(client.media, 'getLocalStream').mockReturnValue(stream as unknown as MediaStream);
+    return publishAndStart(client, ws, 's1', { dataOnly: false });
+  }
+
+  it('changeBandwidth on a sender that reports no encodings sets the cap on a new one', async () => {
+    const { client, ws } = await makeClient();
+    const session = await publishVideo(client, ws);
+    const sender = MockPC.instances[0].senders[0];
+    sender.params = { encodings: [] };
+    await session.changeBandwidth(300);
+    expect(sender.params).toEqual({ encodings: [{ maxBitrate: 300_000 }] });
+    client.close();
+  });
+
+  it('applies the last changeBandwidth and setDegradationPreference to the recovered peer', async () => {
+    const { client, ws } = await makeClient();
+    const session = await publishVideo(client, ws);
+    await session.changeBandwidth(300);
+    await session.changeBandwidth(500);
+    await session.setDegradationPreference('maintain-resolution');
+    const applied = { encodings: [{ maxBitrate: 500_000 }], degradationPreference: 'maintain-resolution' };
+    expect(MockPC.instances[0].senders[0].params).toEqual(applied);
+
+    setIce(client, 's1', 'failed');
+    await vi.advanceTimersByTimeAsync(1000);
+    ws.serverSend({ command: 'start', streamId: 's1' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(MockPC.instances).toHaveLength(2);
+    expect(MockPC.instances[1].senders[0].params).toEqual(applied);
+    client.close();
+  });
+
   it('stop() inside the 500ms restart window does not republish', async () => {
     const { client, ws } = await makeClient();
     const session = await publishAndStart(client, ws, 's1');
@@ -481,9 +579,12 @@ describe('websocket reconnect', () => {
     const session = await publishAndStart(client, ws, 's1');
     setIce(client, 's1', 'connected');
     expect(session.state).toBe('live');
+    const attemptStates: string[] = [];
+    session.on('reconnection_attempt_for_publisher', () => attemptStates.push(session.state));
 
     // ICE recovery
     setIce(client, 's1', 'failed');
+    expect(attemptStates).toEqual(['reconnecting']);
     expect(session.state).toBe('reconnecting');
     await vi.advanceTimersByTimeAsync(1000);
     ws.serverSend({ command: 'start', streamId: 's1' });
@@ -503,6 +604,7 @@ describe('websocket reconnect', () => {
     lastWs().serverSend({ command: 'start', streamId: 's1' });
     await vi.advanceTimersByTimeAsync(0);
     setIce(client, 's1', 'connected');
+    expect(attemptStates).toEqual(['reconnecting', 'reconnecting']);
     expect(seen).toEqual(['s1']);
     expect(session.state).toBe('live');
     // @ts-ignore private

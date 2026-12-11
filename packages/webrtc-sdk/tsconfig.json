@@ -5,7 +5,6 @@
     "module": "ES2020",
     "moduleResolution": "Bundler",
     "declaration": true,
-    "declarationMap": true,
     "stripInternal": true,
     "outDir": "dist",
     "rootDir": "src",
@@ -14,8 +13,7 @@
     "skipLibCheck": true,
     "esModuleInterop": true,
     "forceConsistentCasingInFileNames": true,
-    "types": ["vitest/globals", "node"]
+    "types": []
   },
-  "include": ["src/**/*", "test/**/*"],
-  "exclude": ["node_modules", "dist", "**/*.test.ts", "test/setup.ts"]
-} 
+  "include": ["src/**/*"]
+}

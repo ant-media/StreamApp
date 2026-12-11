@@ -1,229 +1,200 @@
-# WebRTC SDK v2 (TypeScript)
+# Ant Media WebRTC SDK v2
 
-Modern, strictly-typed client SDK for Ant Media Server.
+A TypeScript library for publishing and playing WebRTC streams with Ant Media Server from the browser. It covers publish, play, multitrack rooms, the data channel, local devices, screen share, statistics and automatic recovery after network drops. The SDK is in beta (`2.0.0-beta.1`). This README and the files in `documents/` describe the API as it is in this repository.
 
 ## Install
 
-This package is currently private for development. Build locally:
+The package is not on npm yet. Build it from `packages/webrtc-sdk` in the StreamApp repository:
 
 ```bash
 npm install
 npm run build
 ```
 
+The build writes an ES module and its type declarations to `dist/`. Import it by path:
+
+```js
+import { WebRTCClient } from "./webrtc-sdk/dist/index.js";
+```
+
+Or run `npm pack` after the build and install the tarball it creates in your project. The package name is `@antmedia/webrtc-sdk`, which is what the examples below import.
+
 ## Quick start
 
-```ts
-import { WebRTCClient, getWebSocketURL } from 'webrtc-sdk';
+Publish a camera stream:
 
-// One-liner session helper (recommended for most apps)
-const { client } = await WebRTCClient.createSession({
-  websocketURL: getWebSocketURL('wss://example.com:5443/LiveApp/websocket'),
-  role: 'publisher',
-  streamId: 'stream1',
-  localVideo: document.getElementById('local') as HTMLVideoElement,
-  remoteVideo: document.getElementById('remote') as HTMLVideoElement,
-  mediaConstraints: { audio: true, video: true },
-  autoPlay: true, // attempt autoplay on the remote element after join
+```ts
+import { WebRTCClient } from "@antmedia/webrtc-sdk";
+
+const client = new WebRTCClient({
+  websocketURL: "wss://your-server:5443/LiveApp/websocket",
+  localVideo: document.querySelector<HTMLVideoElement>("#local"),
 });
 
-client.on('play_started', ({ streamId }) => console.log('playing', streamId));
+const session = await client.publish("stream1").ready();
+console.log("publishing", session.streamId);
 ```
 
-
-
-### Common operations
+Play it on another page:
 
 ```ts
-// Stop a session
-await client.stop('stream1');
+import { WebRTCClient } from "@antmedia/webrtc-sdk";
 
-// Send text over data channel
-await client.sendData('stream1', 'hello');
-
-// One-off stats snapshot
-const stats = await client.getStats('stream1');
+const viewer = new WebRTCClient({ websocketURL: "wss://your-server:5443/LiveApp/websocket" });
+const playing = await viewer
+  .play("stream1", { remoteVideo: document.querySelector<HTMLVideoElement>("#remote") })
+  .ready();
 ```
 
-## Events
-
-### Events quick reference
-
-Common events emitted by the SDK (see TypeDoc for full list):
-
-- `initialized`: signaling is ready
-- `publish_started` / `publish_finished`
-- `play_started` / `play_finished`
-- `newTrackAvailable` { stream, track, streamId }
-- `ice_connection_state_changed` { state, streamId }
-- `data_channel_opened` / `data_channel_closed`
-- `data_received` { streamId, data: string | ArrayBuffer }
-- `updated_stats` PeerStats
-- `devices_updated` GroupedDevices
-- `room_joined` / `room_left`
-- `room_information`, `broadcast_object`, `subscriber_count`, `subscriber_list`
-- `video_track_assignments`
-- `reconnection_attempt_for_publisher` / `reconnection_attempt_for_player`
-- `error` { error, message? }
-
-### Listening to events (v2)
+The same calls can be written listeners first: take the session, attach listeners, then wait for it.
 
 ```ts
-client.on('initialized', () => console.log('ready'));
-client.on('publish_started', ({ streamId }) => console.log('publishing', streamId));
-client.on('play_started', ({ streamId }) => console.log('playing', streamId));
-client.on('data_received', ({ streamId, data }) => console.log('dc <-', streamId, data));
-client.on('ice_connection_state_changed', ({ state, streamId }) => console.log('ice', state, streamId));
-client.on('reconnected', ({ streamId }) => console.log('reconnected', streamId));
+import { SDKError } from "@antmedia/webrtc-sdk";
 
-// AMS server notifications exposed as typed events and also under notification:<name>
-client.on('broadcast_object', (obj) => console.log('broadcast_object', obj));
-client.on('notification:subscriberCount', (payload) => console.log('subscriberCount', payload));
+const session = client.publish("stream1", { token: "<publish token>" });
+session.on("data_channel_opened", () => console.log("data channel open"));
+session.on("publish_finished", () => console.log("stream ended"));
+
+try {
+  await session.ready();
+} catch (e) {
+  if (e instanceof SDKError) console.error("publish failed:", e.code);
+}
 ```
 
-## Documentation
+Use the one-line form when you only need the stream to be live. Use the listeners-first form when you need events that can fire before it is live, such as incoming tracks, the data channel opening, or errors, or when you may stop it before it starts.
 
-Generated API docs are available in the `docs/` folder. To regenerate:
+## How it works
+
+A `WebRTCClient` holds one websocket connection to one Ant Media Server application. Create one per server connection. The constructor opens the socket; it does not touch the camera or microphone.
+
+`client.publish()` and `client.play()` return a session at once. A session is one stream that this client publishes (`PublishSession`) or plays (`PlaySession`). Its `ready()` resolves with the session when the server reports the stream live, and rejects with an `SDKError` if the start fails. One client can run several sessions at the same time, each with its own stream id.
+
+A session has a `state`:
+
+| State | Meaning |
+| --- | --- |
+| `starting` | Not live yet: waiting for the socket, the camera and microphone, or the server's confirmation. |
+| `live` | The server reported it live. |
+| `reconnecting` | The websocket or the peer connection is being recovered. |
+| `ended` | Stopped, failed to start, or closed. Final. |
+
+A session moves `starting → live`, then between `live` and `reconnecting` as the network drops and recovers, and finally to `ended`. A start that fails or is stopped goes `starting → ended`. A session lives until you call `session.stop()` or `client.close()`, or the server sends a stop command. Network drops are recovered on the same session object, so you keep your listeners and references.
+
+Apart from `ready()`, `stop()` and the event methods, session methods need the stream to be live or reconnecting. Before that they fail with `session_not_live`; after the session ended, with `session_ended`.
+
+Local devices (camera, microphone, screen share) are under `client.media`, a `MediaManager`. The first publish with media opens the camera and microphone, unless you called `client.media.initLocalStream()` before, for example to show a preview.
+
+Server queries are methods on the client that return the answer: `getStreamInfo`, `getBroadcastObject`, `getSubscriberCount`, `getSubscriberList`, `getTracks`, `getSubtracks`, `getSubtrackCount` and `getRoomInfo`. Each also emits its event (for example `stream_information`).
+
+Events are typed. Listen with `on(event, handler)`, which returns a function that removes the handler; `once` and `off` also exist. The client receives every event. A session receives the events whose payload names its stream id, the server's finished notification included; a session that went live gets one more finished event when it ends. [documents/EventMatrix.md](documents/EventMatrix.md) lists them all.
+
+## Rooms
+
+Publish your stream into the room, then play the room. The other participants' tracks arrive as `newTrackAvailable` on the room session.
+
+```ts
+const me = client.publish("alice", { roomId: "room1" });
+await me.ready();
+
+const room = client.play("room1", { roomId: "room1", userPublishId: "alice" });
+room.on("newTrackAvailable", ({ track, trackId }) => {
+  console.log("track", track.kind, trackId);
+});
+await room.ready();
+```
+
+The [Cookbook](documents/Cookbook.md#conference) shows a full room with video tiles.
+
+## Data channel
+
+```ts
+session.on("data_received", ({ data }) => {
+  if (typeof data === "string") console.log("text", data);
+  else console.log("binary", data.byteLength, "bytes");
+});
+await session.sendData("hello");
+await session.sendData(new Uint8Array([1, 2, 3]).buffer);
+```
+
+The data channel must be enabled in the server application's settings. `sendData` rejects with `data_channel_not_available` while the channel is not open; wait for `data_channel_opened`.
+
+## Devices and screen share
+
+```ts
+const devices = await client.media.listDevices();
+await client.media.selectVideoInput(devices.videoInputs[0].deviceId);
+client.media.muteLocalMic();
+client.media.turnOffLocalCamera();
+await client.media.turnOnLocalCamera();
+await client.media.startScreenShare();
+await client.media.stopScreenShare();
+```
+
+Every publish session follows the local tracks: switching a device or starting a screen share replaces the outgoing track without renegotiation. When the user ends the share from the browser's own control, the camera track comes back on its own (black frames if the camera is turned off).
+
+Called before the local stream exists, these methods first open the camera and microphone as `client.media.initLocalStream()` would, on the device you selected. `turnOffLocalCamera()` then only records that the camera is off, and the stream opens without it.
+
+## Errors
+
+Failures reach you in two ways. A promise rejects with an `SDKError`, whose `code` says what happened. And the `error` event fires with `{ error, message, streamId }`, where `error` is the same kind of code.
+
+```ts
+client.on("error", ({ error, streamId }) => {
+  console.warn("error", error, streamId ?? "");
+});
+```
+
+Some codes come from the SDK itself, for example `NotAllowedError` when camera permission is denied or `timeout` when the server does not answer. Error frames from the server keep their server definition as the code, for example `no_stream_exist`, `streamIdInUse` or `unauthorized_access`. The full list is in [documents/EventMatrix.md](documents/EventMatrix.md#error-codes).
+
+## Recovery
+
+Recovery is on by default (`autoReconnect: true`). When the websocket drops, the client reconnects with backoff and restarts every live stream. When a peer connection fails, that stream is restarted.
+
+```ts
+session.on("reconnection_attempt_for_player", () => console.log("recovering"));
+session.on("reconnected", () => console.log("back", session.state));
+```
+
+`reconnection_attempt_for_publisher` is the publish counterpart. Tune the backoff with `reconnectConfig` (see the [Cookbook](documents/Cookbook.md#reconnect)).
+
+## Running the examples
+
+`examples/` holds four pages: `publish.html`, `play.html`, `conference.html` and `data-channel.html`.
+
+Run them from `packages/webrtc-sdk`:
 
 ```bash
-npm run docs
+npm run examples
 ```
 
-Open `docs/index.html` in a browser.
+This builds the SDK into `examples/sdk/` and starts Vite. Open `http://localhost:5173/examples/publish.html` (Vite prints the address). Pages served this way connect to `ws://localhost:5080/LiveApp/websocket`.
 
-### Architecture and usage guidance
+Or deploy them with StreamApp. Its build (`npm run compile` at the StreamApp root, run by `redeploy.sh` and CI) builds the SDK into `examples/sdk/` and copies the contents of `examples/` into `src/main/webapp/samples/`, so the pages ship in the StreamApp WAR. For a local Ant Media Server, from the StreamApp root:
 
-`WebRTCClient` is the primary API surface. It composes:
-
-- `WebSocketAdaptor`: handles signaling with Ant Media Server (WS commands, notifications).
-- `MediaManager`: handles local media (getUserMedia, device switching, screen share).
-
-For most applications, call methods on `WebRTCClient` only. It exposes the common
-operations you need: `join()`, `publish()`, `play()`, `stop()`, `listDevices()`,
-`selectVideoInput()`, `selectAudioInput()`, `startScreenShare()`, `stopScreenShare()`,
-`sendData()`, `enableStats()/disableStats()`, room/multitrack helpers, and emits typed events.
-
-Note: Methods internally wait for signaling readiness; you don't need to call `ready()` yourself.
-
-Only use `WebSocketAdaptor` or `MediaManager` directly if you have advanced
-customization needs (e.g., custom signaling transport or bespoke media capture).
-Otherwise, prefer the higher-level `WebRTCClient` methods.
-
-### Room / Multitrack quick start
-
-```ts
-// Join a room
-await client.joinRoom({ roomId: 'my-room', streamId: 'publisher1' });
-
-// Selectively play only some subtracks of a main stream
-await client.playSelective({
-  streamId: 'mainStreamId',
-  enableTracks: ['camera_user1', 'screen_user2'],
-  disableTracksByDefault: true,
-});
-
-// Enable/disable a specific subtrack
-client.enableTrack('mainStreamId', 'camera_user3', true);
-
-// Force quality (ABR)
-client.forceStreamQuality('mainStreamId', 720); // or 'auto'
+```bash
+./redeploy.sh
 ```
 
-### Device management and screen share
+The script builds the WAR, copies it into `~/softwares/ant-media-server` and recreates LiveApp, WebRTCAppEE and live. Open `http://localhost:5080/LiveApp/samples/index.html`, or `http://<server>:5080/<app>/samples/index.html` on any server. Pages served from an app connect to that app's websocket.
 
-```ts
-// Switch devices without renegotiation
-await client.selectVideoInput('camera-device-id');
-await client.selectAudioInput('mic-device-id');
-
-// Camera on/off keeps sender alive (black dummy track)
-await client.turnOffLocalCamera();
-await client.turnOnLocalCamera();
-
-// Screen share and overlay (PIP camera)
-await client.startScreenShare();
-await client.stopScreenShare();
-await client.startScreenWithCameraOverlay();
-await client.stopScreenWithCameraOverlay();
-```
-
-### Data channel
-
-```ts
-// Text
-await client.sendData('s1', 'hello');
-// Binary
-await client.sendData('s1', new Uint8Array([1,2,3]).buffer);
-// Optional sanitize received strings
-client.setSanitizeDataChannelStrings(true);
-client.on('data_received', ({ data }) => console.log('rx', data));
-```
-
-## Feature examples
-
-### Reconnect configuration
-
-```ts
-client.configureReconnect({ backoff: "exp", baseMs: 500, maxMs: 10000, jitter: 0.3 });
-client.on("reconnected", ({ streamId }) => console.log("reconnected", streamId));
-```
-
-### Device hot-swap and track controls
-
-```ts
-client.on("device_hotswapped", e => console.log("hotswapped", e));
-
-// Pause/resume tracks without renegotiation
-client.pauseTrack("audio");
-client.resumeTrack("audio");
-```
-
-### Remote audio level (viewer)
-
-```ts
-await client.enableRemoteAudioLevel("s1", level => console.log(level), 200);
-client.disableRemoteAudioLevel("s1");
-```
-
-### Data-only publish
-
-```ts
-const { client } = await WebRTCClient.createSession({
-  websocketURL: getWebSocketURL('wss://example.com:5443/LiveApp/websocket'),
-  role: 'publisher',
-  streamId: 'data-only',
-  onlyDataChannel: true,
-});
-await client.sendJSON('data-only', { hello: 'world' });
-```
-
-### Stats helpers
-
-```ts
-// One-off snapshot and event
-const stats = await client.getStats('s1');
-client.on('updated_stats', (ps) => console.log(ps));
-
-// Poll every 2s
-client.enableStats('s1', 2000);
-```
-
-## Troubleshooting
-
-- Autoplay blocked: browsers may block autoplay with sound. Use `autoPlay: true` and call `videoEl.play()` on a user gesture if needed.
-- HTTPS required: `getUserMedia` and `getDisplayMedia` need HTTPS (or localhost). Serve examples over HTTPS.
-- TURN/ICE: if connections fail across networks, configure proper TURN servers on Ant Media Server and pass `peerConfig.iceServers` if needed.
-
-## Examples
-
-- `examples/publish.html`
-- `examples/play.html`
-- `examples/room.html` (rooms/multitrack, enable/disable subtracks, force quality, selective play)
+On any setup, add `?websocketURL=wss://host:5443/App/websocket` to a page address to use another server.
 
 ## Development
 
-- Lint: `npm run lint` (ESLint)
-- Format: Prettier (integrated; run `npm run lint:fix` for quick fixes)
-- Tests: `npm test`
-- Docs: `npm run docs`
+| Command | What it does |
+| --- | --- |
+| `npm run build` | Clean `dist/` and compile with `tsc`. |
+| `npm run clean` | Remove `dist/` and `examples/sdk/`. |
+| `npm run typecheck` | Type-check without writing files. |
+| `npm run lint` | ESLint over `src/`. `npm run lint:fix` fixes what it can. |
+| `npm test` | Run the Vitest suite once. `npm run test:watch` keeps it running. |
+| `npm run examples` | Build into `examples/sdk/`, then serve the example pages with Vite. |
+| `npm run docs` | Generate the API reference into `docs/` with TypeDoc. |
 
+## Documents
+
+- [Cookbook](documents/Cookbook.md): recipes for each task.
+- [Event matrix](documents/EventMatrix.md): every event and error code.
+- [Migrating from v1](documents/V2-vs-V1.md): `WebRTCAdaptor` to v2, method by method.
+- [Manual test plan](documents/ManualTestPlan.md): the release checklist.

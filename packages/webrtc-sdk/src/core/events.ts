@@ -1,6 +1,6 @@
-import type { ErrorCode } from "./errors";
-import type { GroupedDevices } from "./types";
-import type { PeerStats } from "./peer-stats";
+import type { ErrorCode } from "./errors.js";
+import type { GroupedDevices } from "./types.js";
+import type { PeerStats } from "./peer-stats.js";
 
 /** One entry of a room's `streamList`. */
 export interface RoomStreamEntry {
@@ -162,6 +162,8 @@ export interface EventMap {
   local_tracks_changed: void;
   local_track_paused: { kind: "audio" | "video" };
   local_track_resumed: { kind: "audio" | "video" };
+  /** The browser ended a screen share (with or without the camera overlay); the camera is back. */
+  screen_share_stopped: void;
   /** Server error frames arrive as `{ error: definition, message: frame, streamId }`. */
   error: { error: ErrorCode; message?: unknown; streamId?: string };
 

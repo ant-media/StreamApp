@@ -60,6 +60,9 @@ interface ActiveStreamInfo {
   session?: StreamSession;
   /** Set by the server's started notification. */
   live?: boolean;
+  /** Last changeBandwidth()/setDegradationPreference(), applied again to a recovered peer. */
+  bandwidth?: number | "unlimited";
+  degradation?: RTCDegradationPreference;
 }
 
 interface ChunkState {
@@ -221,7 +224,7 @@ export class WebRTCClient extends Emitter<EventMap> {
       "local_track_paused",
       "local_track_resumed",
       "error",
-      "notification:screen_share_stopped",
+      "screen_share_stopped",
     ] as const;
     this.mediaUnsubs = mediaEvents.map(ev =>
       this.media.on(ev, (p: unknown) => (this.emit as (e: string, p: unknown) => void)(ev, p))
@@ -370,11 +373,12 @@ export class WebRTCClient extends Emitter<EventMap> {
     session?.emit(FINISHED[mode], { streamId });
   }
 
-  /** Every event goes to the client, and to the live session of the stream it names. */
+  /**
+   * Every event goes to the client, and to the active session of the stream it names. A session's
+   * own end clears its stream first, so emitFinished/stop() deliver that finished event once.
+   */
   override emit<K extends keyof EventMap>(event: K, payload: EventMap[K]): void {
     super.emit(event, payload);
-    // a session's finished event is its end, emitted by emitFinished/stop
-    if (event === FINISHED.publish || event === FINISHED.play) return;
     const id = (payload as { streamId?: unknown } | undefined)?.streamId;
     if (typeof id !== "string") return;
     const session = this.activeStreams.get(id)?.session;
@@ -553,7 +557,8 @@ export class WebRTCClient extends Emitter<EventMap> {
   }
 
   /**
-   * Leave the room (server side). This will also close all peer connections for this client.
+   * Send the legacy leave-room command. Only the command: no peer connection is closed and no
+   * session ended here, stop() them for that.
    */
   async leaveRoom(roomId: string, streamId?: string): Promise<void> {
     await this.ready();
@@ -629,7 +634,7 @@ export class WebRTCClient extends Emitter<EventMap> {
   }
 
   /** @internal */
-  async forceStreamQuality(streamId: string, height: number | "auto"): Promise<void> {
+  async forceStreamQuality(streamId: string, height: number): Promise<void> {
     await this.ready();
     this.sendCommand({
       command: "forceStreamQuality",
@@ -640,12 +645,15 @@ export class WebRTCClient extends Emitter<EventMap> {
 
   /** @internal */
   async changeBandwidth(streamId: string, bandwidth: number | "unlimited"): Promise<void> {
+    const info = this.activeStreams.get(streamId);
+    if (info) info.bandwidth = bandwidth;
     const ctx = this.peers.get(streamId);
     if (!ctx) return;
     const sender = ctx.videoSender || ctx.pc.getSenders().find(s => s.track?.kind === "video");
     if (!sender) return;
     const params = sender.getParameters();
-    params.encodings = params.encodings || [{}];
+    // some browsers report none before negotiation
+    if (!params.encodings?.length) params.encodings = [{}];
     if (bandwidth === "unlimited") {
       delete (params.encodings[0] as Record<string, unknown>).maxBitrate;
     } else {
@@ -663,6 +671,8 @@ export class WebRTCClient extends Emitter<EventMap> {
     streamId: string,
     preference: RTCDegradationPreference
   ): Promise<void> {
+    const info = this.activeStreams.get(streamId);
+    if (info) info.degradation = preference;
     const ctx = this.peers.get(streamId);
     if (!ctx) return;
     const sender = ctx.videoSender || ctx.pc.getSenders().find(s => s.track?.kind === "video");
@@ -832,7 +842,8 @@ export class WebRTCClient extends Emitter<EventMap> {
           ps.videoRoundTripTime = s.roundTripTime;
           ps.videoJitter = s.jitter;
         }
-      } else if (r.type === "candidate-pair" && r.state === "succeeded") {
+      } else if (r.type === "candidate-pair" && r.state === "succeeded" && r.nominated) {
+        // the pair in use; other succeeded pairs are only candidates
         const s: RTCIceCandidatePairStats = r;
         if (s.availableOutgoingBitrate != null) {
           ps.availableOutgoingBitrateKbps = s.availableOutgoingBitrate / 1000;
@@ -893,6 +904,10 @@ export class WebRTCClient extends Emitter<EventMap> {
     if (typeof data === "string") {
       open().send(data);
       return;
+    }
+    // the receiver would not reassemble it
+    if (data.byteLength > MAX_TRANSFER_BYTES) {
+      throw new SDKError("data_too_large", `binary data over ${MAX_TRANSFER_BYTES} bytes`);
     }
     const channel = open();
     const CHUNK_SIZE = 16000;
@@ -1136,7 +1151,10 @@ export class WebRTCClient extends Emitter<EventMap> {
           for (const [t, s] of transfers) {
             if (now - s.ts > CHUNK_TTL_MS) transfers.delete(t);
           }
-          if (total >= 1 && total <= MAX_TRANSFER_BYTES) {
+          if (total === 0) {
+            // no chunks follow an empty message
+            this.emit("data_received", { streamId, data: new ArrayBuffer(0) });
+          } else if (total >= 1 && total <= MAX_TRANSFER_BYTES) {
             transfers.set(token, { expected: total, received: 0, buffers: [], ts: now });
           }
           return;
@@ -1208,7 +1226,8 @@ export class WebRTCClient extends Emitter<EventMap> {
 
   private async startPublishing(streamId: string): Promise<void> {
     const pc = this.peers.get(streamId)?.pc ?? this.createPeer(streamId);
-    const dataOnly = !!this.activeStreams.get(streamId)?.dataOnly;
+    const info = this.activeStreams.get(streamId);
+    const dataOnly = !!info?.dataOnly;
     const stream = dataOnly ? null : this.media.getLocalStream();
     if (!stream && !dataOnly) throw new SDKError("no_local_stream");
 
@@ -1226,6 +1245,9 @@ export class WebRTCClient extends Emitter<EventMap> {
         ctx.audioSender = ctx.audioSender || senders.find(s => s.track?.kind === "audio");
       }
     }
+    // a recovered peer is new: the stream's sender settings go on it again
+    if (info?.bandwidth !== undefined) await this.changeBandwidth(streamId, info.bandwidth);
+    if (info?.degradation) await this.setDegradationPreference(streamId, info.degradation);
 
     try {
       const dc = pc.createDataChannel
@@ -1440,14 +1462,15 @@ export class WebRTCClient extends Emitter<EventMap> {
         this.emit("room_left", obj as RoomLeft);
       }
       if (def) this.emit(`notification:${def}`, payload);
+      if (def === "server_will_stop") {
+        this.emit("server_will_stop", payload);
+        // v1 parity: drop the socket, the reconnect loop brings it back
+        this.ws?.close();
+        this.onSocketLost(undefined);
+        return;
+      }
     } else if (info === "closed") {
       this.onSocketLost(obj);
-      return;
-    } else if (info === "server_will_stop") {
-      this.emit("server_will_stop", obj);
-      // v1 parity: drop the socket, the reconnect loop brings it back
-      this.ws?.close();
-      this.onSocketLost(undefined);
       return;
     }
 
@@ -1487,12 +1510,28 @@ export class WebRTCClient extends Emitter<EventMap> {
   /** Socket gone without close(): fail what waits on it, tell the app, reconnect with backoff. */
   private onSocketLost(ev: unknown): void {
     this.failWaiting();
+    // live streams recover from now on; their restart after the reopen announces nothing more
+    if (this.autoReconnect && !this.closed) {
+      for (const [streamId, info] of this.activeStreams) {
+        if (info.live) this.beginRecovery(streamId);
+      }
+    }
     this.emit("closed", ev);
     if (!this.autoReconnect || this.closed || this.socketTimer) return;
     this.socketTimer = setTimeout(() => {
       this.socketTimer = null;
       this.ws?.connect();
     }, this.computeNextDelay(this.socketAttempts++));
+  }
+
+  /** Mark an active stream recovering and announce it, unless a recovery is already in flight. */
+  private beginRecovery(streamId: string): void {
+    const mode = this.activeStreams.get(streamId)?.mode;
+    if (!mode || this.reconnectInFlight.has(streamId)) return;
+    // recovering before the event, so its listeners see the session reconnecting
+    this.reconnectInFlight.add(streamId);
+    if (mode === "publish") this.emit("reconnection_attempt_for_publisher", { streamId });
+    else this.emit("reconnection_attempt_for_player", { streamId });
   }
 
   /** ICE reached a healthy state: drop any scheduled teardown and close out a recovery. */
@@ -1518,15 +1557,7 @@ export class WebRTCClient extends Emitter<EventMap> {
       floor = Math.max(floor, 1000);
     }
     // one attempt event per recovery; watchdog re-arms stay silent
-    const mode = this.reconnectInFlight.has(streamId)
-      ? undefined
-      : this.activeStreams.get(streamId)?.mode;
-    if (mode === "publish") {
-      this.emit("reconnection_attempt_for_publisher", { streamId });
-    } else if (mode === "play") {
-      this.emit("reconnection_attempt_for_player", { streamId });
-    }
-    this.reconnectInFlight.add(streamId);
+    this.beginRecovery(streamId);
     const nextDelay = Math.max(
       floor,
       this.computeNextDelay(this.reconnectAttempts.get(streamId) ?? 0)

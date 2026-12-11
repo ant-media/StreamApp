@@ -12,7 +12,7 @@ class MockPC {
       ['out1', { type: 'outbound-rtp', kind: 'video', bytesSent: 5000, packetsSent: 50, frameWidth: 1280, frameHeight: 720, framesEncoded: 100, timestamp: base }],
       ['in1', { type: 'inbound-rtp', kind: 'audio', bytesReceived: 3000, packetsReceived: 30, timestamp: base }],
       ['rin1', { type: 'remote-inbound-rtp', kind: 'video', packetsLost: 2, roundTripTime: 0.06, jitter: 0.003 }],
-      ['pair', { type: 'candidate-pair', state: 'succeeded', availableOutgoingBitrate: 4000000, currentRoundTripTime: 0.08 }],
+      ['pair', { type: 'candidate-pair', state: 'succeeded', nominated: true, availableOutgoingBitrate: 4000000, currentRoundTripTime: 0.08 }],
     ]);
   }
 }
@@ -62,6 +62,17 @@ describe('getStats', () => {
       framesDropped: 3,
       framesReceived: 95,
       videoPacketsReceived: 5,
+    });
+  });
+
+  it('reads round trip and available bitrate from the nominated candidate pair only', async () => {
+    const client = withReports([
+      { type: 'candidate-pair', state: 'succeeded', nominated: true, currentRoundTripTime: 0.04, availableOutgoingBitrate: 2000000 },
+      { type: 'candidate-pair', state: 'succeeded', nominated: false, currentRoundTripTime: 0.3, availableOutgoingBitrate: 500000 },
+    ]);
+    expect(await client.getStats('s1')).toMatchObject({
+      currentRoundTripTime: 0.04,
+      availableOutgoingBitrateKbps: 2000,
     });
   });
 

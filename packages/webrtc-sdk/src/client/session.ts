@@ -18,9 +18,10 @@ export type SessionState = "starting" | "live" | "reconnecting" | "ended";
 
 /**
  * One stream of a {@link WebRTCClient}, returned as soon as it is started. It emits the events of
- * its own stream; a stream that went live emits its finished event last. It lives until stop(),
- * close() or a server stop; recovery keeps it. Until it is live, its stream methods fail with
- * `session_not_live`; once ended, with `session_ended`.
+ * its own stream, the server's finished notification included (the source stopped, the session
+ * stays); a stream that went live emits one finished event last, when it ends. It lives until
+ * stop(), close() or a server stop; recovery keeps it. Until it is live, its stream methods fail
+ * with `session_not_live`; once ended, with `session_ended`.
  */
 export abstract class StreamSession extends Emitter<StreamEventMap> {
   /** @internal */
@@ -107,8 +108,8 @@ export class PlaySession extends StreamSession {
     return this.state === "ended" ? null : this.client.remoteStream(this.streamId);
   }
 
-  /** Force an ABR height, or `auto`. */
-  async forceStreamQuality(height: number | "auto"): Promise<void> {
+  /** Force an ABR height; 0 returns to automatic. */
+  async forceStreamQuality(height: number): Promise<void> {
     return this.live().forceStreamQuality(this.streamId, height);
   }
 
@@ -133,9 +134,9 @@ export class PlaySession extends StreamSession {
     this.live().disableRemoteAudioLevel(this.streamId);
   }
 
-  /** Assign or unassign a video track of the room, e.g. to pin a participant. */
-  async assignVideoTrack(videoTrackId: string, enabled: boolean): Promise<void> {
-    return this.live().assignVideoTrack(this.streamId, videoTrackId, enabled);
+  /** Put participant `streamId` on video track `videoTrackId` (pin), or release it. */
+  async assignVideoTrack(videoTrackId: string, streamId: string, enabled: boolean): Promise<void> {
+    return this.live().assignVideoTrack(streamId, videoTrackId, enabled);
   }
 
   /** Pagination window of the video track assignments. */

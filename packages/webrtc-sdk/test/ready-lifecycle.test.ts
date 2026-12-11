@@ -191,7 +191,7 @@ async function expectEveryStreamMethodToFail(pub: PublishSession, play: PlaySess
     ['toggleAudio', () => play.toggleAudio('t', true)],
     ['enableRemoteAudioLevel', () => play.enableRemoteAudioLevel(() => {})],
     ['disableRemoteAudioLevel', () => play.disableRemoteAudioLevel()],
-    ['assignVideoTrack', () => play.assignVideoTrack('t', true)],
+    ['assignVideoTrack', () => play.assignVideoTrack('t', 'p', true)],
     ['updateVideoTrackAssignments', () => play.updateVideoTrackAssignments(0, 5)],
     ['setMaxVideoTrackCount', () => play.setMaxVideoTrackCount(3)],
     ['requestVideoTrackAssignments', () => play.requestVideoTrackAssignments()],
@@ -254,13 +254,17 @@ describe('ready() lifecycle over the websocket transport', () => {
     const client = new WebRTCClient({ websocketURL: 'wss://x', mediaManager: media });
     const errors = vi.fn();
     const paused = vi.fn();
+    const shareStopped = vi.fn();
     client.on('error', errors);
     client.on('local_track_paused', paused);
+    client.on('screen_share_stopped', shareStopped);
 
     media.emit('error', { error: 'set_sink_id_failed' });
     media.emit('local_track_paused', { kind: 'audio' });
+    media.emit('screen_share_stopped', undefined);
     expect(errors).toHaveBeenCalledWith({ error: 'set_sink_id_failed' });
     expect(paused).toHaveBeenCalledWith({ kind: 'audio' });
+    expect(shareStopped).toHaveBeenCalledTimes(1);
 
     client.close();
     media.emit('error', { error: 'after_close' });
@@ -416,6 +420,14 @@ describe('publish() waits for local media', () => {
     await livePublish(client, ws, 's1');
     await livePublish(client, ws, 's2');
     expect(getUserMedia).toHaveBeenCalledTimes(1);
+    client.close();
+  });
+
+  it('a device call before the first publish leaves it both camera and microphone', async () => {
+    const { client, ws } = await readyPublisher();
+    await client.media.selectAudioInput('mic-2');
+    await livePublish(client, ws, 's1');
+    expect(ws.sent.find((m) => m.command === 'publish')).toMatchObject({ video: true, audio: true });
     client.close();
   });
 

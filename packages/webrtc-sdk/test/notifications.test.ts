@@ -173,17 +173,39 @@ describe('stop()', () => {
       session.on('publish_finished', () => events.push('publish_finished'));
       session.on('data_received', () => events.push('data_received'));
       session.on('error', () => events.push('error'));
-      // a finished notification that does not end the stream is the client's only
+      // the source stopping does not end the session; it hears that too
       ws.serverSend({ command: 'notification', definition: 'publish_finished', streamId: 's1' });
-      expect([finished, events, session.state]).toEqual([['s1'], [], 'live']);
+      expect([finished, events, session.state]).toEqual([['s1'], ['publish_finished'], 'live']);
       await end(client, ws, session);
+      expect([events, session.state], how).toEqual([['publish_finished', 'publish_finished'], 'ended']);
       // late frames and events about s1
       ws.serverSend({ command: 'notification', definition: 'publish_finished', streamId: 's1' });
       ws.serverSend({ command: 'error', definition: 'no_stream_exist', streamId: 's1' });
       client.emit('data_received', { streamId: 's1', data: 'late' });
-      expect(events, how).toEqual(['publish_finished']);
+      expect(events, how).toEqual(['publish_finished', 'publish_finished']);
       client.close();
     }
+  });
+
+  it('the source stops, the session stays and hears play_finished; later stop() delivers one more', async () => {
+    const { client, ws } = openClient();
+    const live = client.play('v1').ready();
+    await tick();
+    ws.serverSend({ command: 'notification', definition: 'play_started', streamId: 'v1' });
+    const session = await live;
+    const events: string[] = [];
+    session.on('play_finished', ({ streamId }) => events.push(streamId));
+
+    ws.serverSend({ command: 'notification', definition: 'play_finished', streamId: 'v1' });
+    expect([events, session.state]).toEqual([['v1'], 'live']);
+
+    const stopping = session.stop();
+    await tick();
+    ws.serverSend({ command: 'notification', definition: 'play_finished', streamId: 'v1' });
+    await stopping;
+    expect([events, session.state]).toEqual([['v1', 'v1'], 'ended']);
+    client.close();
+    expect(events).toEqual(['v1', 'v1']);
   });
 
   it('emits locally and resolves at once when the socket is down', async () => {
@@ -350,7 +372,7 @@ describe('notifications mapping', () => {
     // dynamic
     notify('subscriberCount');
     // v1 parity: the client drops the socket, which the app sees as closed
-    ws.serverSend({ command: 'server_will_stop' });
+    ws.serverSend({ command: 'notification', definition: 'server_will_stop' });
 
     expect(events).toEqual([
       'publish_started',

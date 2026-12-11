@@ -17,6 +17,8 @@ export class MediaManager extends Emitter<EventMap> {
   private screenVideoTrack: MediaStreamTrack | null = null;
   private screenShareAudioTrack: MediaStreamTrack | null = null;
   private cameraOverlayTrack: MediaStreamTrack | null = null;
+  // the overlay's inset element, drawn from cameraOverlayTrack
+  private overlayCamVideo: HTMLVideoElement | null = null;
   private overlayTimer: ReturnType<typeof setInterval> | null = null;
   private selectedVideoInputId: string | null = null;
   private selectedAudioInputId: string | null = null;
@@ -38,6 +40,21 @@ export class MediaManager extends Emitter<EventMap> {
     super();
     this.localVideo = opts.localVideo ?? null;
     this.constraints = opts.mediaConstraints ?? { video: true, audio: true };
+  }
+
+  /** True after muteLocalMic() or pauseLocalTrack("audio"), until undone. */
+  get micMuted(): boolean {
+    return this.paused.audio;
+  }
+
+  /** True after turnOffLocalCamera(), until turnOnLocalCamera(). */
+  get cameraOff(): boolean {
+    return this.cameraDisabled;
+  }
+
+  /** True during a screen share, with or without the camera overlay. */
+  get screenSharing(): boolean {
+    return this.screenVideoTrack !== null;
   }
 
   /** Return the currently active local stream, if any. */
@@ -68,6 +85,7 @@ export class MediaManager extends Emitter<EventMap> {
     for (const t of stream.getTracks()) t.enabled = !this.paused[t.kind as "audio" | "video"];
     this.localStream = stream;
     if (this.localVideo) this.localVideo.srcObject = stream;
+    this.remeterLocalAudio();
     await this.refreshDevices();
 
     try {
@@ -76,6 +94,16 @@ export class MediaManager extends Emitter<EventMap> {
     } catch {
       // ignore if unsupported
     }
+  }
+
+  /**
+   * Open the local stream as initLocalStream() does when there is none, so a device call never
+   * leaves a stream with only its own track; true if it opened one.
+   */
+  private async ensureLocalStream(): Promise<boolean> {
+    if (this.localStream) return false;
+    await this.initLocalStream();
+    return true;
   }
 
   // v1 parity: a device change only refreshes the list, it never swaps tracks
@@ -135,15 +163,47 @@ export class MediaManager extends Emitter<EventMap> {
       typeof source === "string"
         ? { deviceId: { exact: source } }
         : { facingMode: source.facingMode };
+    const restore = this.saveSelection();
     this.constraints = { ...this.constraints, video };
     this.selectedVideoInputId = typeof source === "string" ? source : null;
-    // camera off or screen shared: restoreCameraVideoTrack applies the selection later
-    if (!this.cameraDisabled && !this.screenVideoTrack) {
-      const cam = await navigator.mediaDevices.getUserMedia({ video, audio: false });
-      const vtrack = cam.getVideoTracks()[0];
-      if (vtrack) this.setLocalTrack(vtrack);
+    try {
+      // no stream yet: it opens on the selection
+      if (await this.ensureLocalStream()) return;
+      // overlay share: its camera switches now, off or not (the draw loop leaves it out while off);
+      // camera off or plain screen share: restoreCameraVideoTrack applies the selection later
+      const inset = this.overlayCamVideo;
+      if (inset) {
+        const cam = await navigator.mediaDevices.getUserMedia({ video, audio: false });
+        const vtrack = cam.getVideoTracks()[0];
+        if (vtrack && inset === this.overlayCamVideo) {
+          inset.srcObject = new MediaStream([vtrack]);
+          void inset.play().catch(() => {});
+          this.cameraOverlayTrack?.stop();
+          this.cameraOverlayTrack = vtrack;
+        } else {
+          // the share ended meanwhile: nothing would draw it
+          vtrack?.stop();
+        }
+      } else if (!this.cameraDisabled && !this.screenVideoTrack) {
+        const cam = await navigator.mediaDevices.getUserMedia({ video, audio: false });
+        const vtrack = cam.getVideoTracks()[0];
+        if (vtrack) this.setLocalTrack(vtrack);
+      }
+    } catch (e) {
+      restore();
+      throw e;
     }
     await this.refreshDevices();
+  }
+
+  /** The constraints and input selections now; the returned function puts them back. */
+  private saveSelection(): () => void {
+    const { constraints, selectedVideoInputId, selectedAudioInputId } = this;
+    return () => {
+      this.constraints = constraints;
+      this.selectedVideoInputId = selectedVideoInputId;
+      this.selectedAudioInputId = selectedAudioInputId;
+    };
   }
 
   /** Set audio output device (sinkId) for a given media element; stores selection for future emits. */
@@ -168,16 +228,24 @@ export class MediaManager extends Emitter<EventMap> {
   /** Update audio constraints to use a specific deviceId and refresh stream. */
   async selectAudioInput(deviceId: string): Promise<void> {
     const audio: MediaTrackConstraints = { deviceId: { exact: deviceId } };
+    const restore = this.saveSelection();
     this.constraints = { ...this.constraints, audio };
     this.selectedAudioInputId = deviceId;
-    if (this.primaryGainNode) {
-      // keep volume control: rebuild the gain chain on the selected mic
-      await this.installGainNodeForLocalAudio();
-    } else {
-      // Reacquire only audio and replace in-place (v1 parity)
-      const onlyAudio = await navigator.mediaDevices.getUserMedia({ audio, video: false });
-      const atrack = onlyAudio.getAudioTracks()[0];
-      if (atrack) this.setLocalTrack(atrack);
+    try {
+      // no stream yet: it opens on the selection
+      if (await this.ensureLocalStream()) return;
+      if (this.primaryGainNode) {
+        // keep volume control: rebuild the gain chain on the selected mic
+        await this.installGainNodeForLocalAudio();
+      } else {
+        // Reacquire only audio and replace in-place (v1 parity)
+        const onlyAudio = await navigator.mediaDevices.getUserMedia({ audio, video: false });
+        const atrack = onlyAudio.getAudioTracks()[0];
+        if (atrack) this.setLocalTrack(atrack);
+      }
+    } catch (e) {
+      restore();
+      throw e;
     }
     await this.refreshDevices();
   }
@@ -188,6 +256,9 @@ export class MediaManager extends Emitter<EventMap> {
    */
   turnOffLocalCamera(): void {
     this.cameraDisabled = true;
+    // no stream: it opens without the camera; a share: the overlay leaves the camera out and
+    // restoreCameraVideoTrack applies it when the share ends
+    if (!this.localStream || this.screenVideoTrack) return;
     // Initialize black dummy frame and keep sending at intervals similar to v1
     this.getBlackVideoTrack();
     const vtrack = this.replacementStream?.getVideoTracks()[0] || this.blackVideoTrack;
@@ -205,7 +276,15 @@ export class MediaManager extends Emitter<EventMap> {
     this.cameraDisabled = false;
     this.clearBlackVideoTrackTimer();
     this.stopBlackVideoTrack();
-    await this.restoreCameraVideoTrack();
+    try {
+      // a share keeps its video; restoreCameraVideoTrack brings the camera back when it ends
+      if (this.screenVideoTrack || (await this.ensureLocalStream())) return;
+      await this.restoreCameraVideoTrack();
+    } catch (e) {
+      // no camera: off again, with black frames as before
+      this.turnOffLocalCamera();
+      throw e;
+    }
   }
 
   /** Selected camera constraint, falling back to the configured video constraint. */
@@ -281,14 +360,14 @@ export class MediaManager extends Emitter<EventMap> {
     this.replacementStream = null;
   }
 
-  /** Disable sending from the current local audio track(s). */
+  /** Disable sending from the current local audio track(s): pauseLocalTrack("audio"). */
   muteLocalMic(): void {
-    this.setPaused("audio", true);
+    this.pauseLocalTrack("audio");
   }
 
-  /** Enable sending from the current local audio track(s). */
+  /** Enable sending from the current local audio track(s): resumeLocalTrack("audio"). */
   unmuteLocalMic(): void {
-    this.setPaused("audio", false);
+    this.resumeLocalTrack("audio");
   }
 
   /** Replace local video track with a screen capture track. If system audio is available, mix with mic. */
@@ -300,37 +379,59 @@ export class MediaManager extends Emitter<EventMap> {
     })) as MediaStream;
     const vtrack = screen.getVideoTracks()[0];
     if (!vtrack) return;
-    this.screenVideoTrack = vtrack;
-
-    // Mix system audio with mic if present; without it the mic track is left alone
     let mixed: MediaStream | null = null;
-    if (screen.getAudioTracks().length > 0) {
-      for (const t of this.mixMicStream?.getTracks() ?? []) t.stop();
-      this.mixMicStream = await navigator.mediaDevices.getUserMedia({
-        audio: this.constraints.audio ?? true,
-        video: false,
-      });
-      mixed = this.mixAudioStreams(screen, this.mixMicStream);
+    try {
+      // after getDisplayMedia, which needs the user's gesture
+      await this.ensureLocalStream();
+      // Mix system audio with mic if present; without it the mic track is left alone
+      if (screen.getAudioTracks().length > 0) {
+        for (const t of this.mixMicStream?.getTracks() ?? []) t.stop();
+        this.mixMicStream = await navigator.mediaDevices.getUserMedia({
+          audio: this.constraints.audio ?? true,
+          video: false,
+        });
+        mixed = this.mixAudioStreams(screen, this.mixMicStream);
+      }
+    } catch (e) {
+      // nothing would use the capture
+      for (const t of screen.getTracks()) t.stop();
+      throw e;
     }
 
+    this.screenVideoTrack = vtrack;
     this.setLocalTrack(vtrack);
     const audioTrack = mixed?.getAudioTracks()[0];
     if (audioTrack) this.setLocalTrack(audioTrack);
 
     vtrack.onended = () => {
       void this.stopScreenShare();
+      this.emit("screen_share_stopped", undefined);
     };
   }
 
   /** Restore camera video track by reinitializing getUserMedia with current constraints. */
   async stopScreenShare(): Promise<void> {
-    if (this.screenVideoTrack) {
+    // no share: nothing to restore
+    if (!this.screenVideoTrack) return;
+    try {
+      this.screenVideoTrack.stop();
+    } catch {
+      // ignore
+    }
+    this.screenVideoTrack = null;
+    // camera overlay share: stop its draw loop and inset camera
+    if (this.overlayTimer) {
+      clearInterval(this.overlayTimer);
+      this.overlayTimer = null;
+    }
+    this.overlayCamVideo = null;
+    if (this.cameraOverlayTrack) {
       try {
-        this.screenVideoTrack.stop();
+        this.cameraOverlayTrack.stop();
       } catch {
         // ignore
       }
-      this.screenVideoTrack = null;
+      this.cameraOverlayTrack = null;
     }
     if (this.screenShareAudioTrack) {
       try {
@@ -371,12 +472,20 @@ export class MediaManager extends Emitter<EventMap> {
     })) as MediaStream;
     const screenTrack = screen.getVideoTracks()[0];
     if (!screenTrack) return;
-
-    // get camera video only
-    const cam = await navigator.mediaDevices.getUserMedia({
-      video: this.constraints.video ?? true,
-      audio: false,
-    });
+    let cam: MediaStream;
+    try {
+      // after getDisplayMedia, which needs the user's gesture
+      await this.ensureLocalStream();
+      // get camera video only
+      cam = await navigator.mediaDevices.getUserMedia({
+        video: this.constraints.video ?? true,
+        audio: false,
+      });
+    } catch (e) {
+      // nothing would use the capture
+      for (const t of screen.getTracks()) t.stop();
+      throw e;
+    }
     const camTrack = cam.getVideoTracks()[0] ?? null;
     this.cameraOverlayTrack = camTrack;
 
@@ -384,7 +493,7 @@ export class MediaManager extends Emitter<EventMap> {
     const canvas = document.createElement("canvas");
     const ctx = canvas.getContext("2d");
     const screenVideo = document.createElement("video");
-    const camVideo = document.createElement("video");
+    const camVideo = (this.overlayCamVideo = document.createElement("video"));
     screenVideo.srcObject = new MediaStream([screenTrack]);
     camVideo.srcObject = camTrack ? new MediaStream([camTrack]) : null;
     screenVideo.muted = true;
@@ -396,7 +505,7 @@ export class MediaManager extends Emitter<EventMap> {
     // attach onended to auto-restore
     screenTrack.onended = () => {
       void this.stopScreenWithCameraOverlay();
-      this.emit("notification:screen_share_stopped", undefined);
+      this.emit("screen_share_stopped", undefined);
     };
 
     // draw loop roughly 15fps
@@ -422,45 +531,33 @@ export class MediaManager extends Emitter<EventMap> {
   }
 
   /** Stop screen+camera overlay and restore camera. */
-  async stopScreenWithCameraOverlay(): Promise<void> {
-    if (this.overlayTimer) {
-      clearInterval(this.overlayTimer);
-      this.overlayTimer = null;
-    }
-    if (this.screenVideoTrack) {
-      try {
-        this.screenVideoTrack.stop();
-      } catch {
-        // ignore
-      }
-      this.screenVideoTrack = null;
-    }
-    if (this.cameraOverlayTrack) {
-      try {
-        this.cameraOverlayTrack.stop();
-      } catch {
-        // ignore
-      }
-      this.cameraOverlayTrack = null;
-    }
-    await this.restoreCameraVideoTrack();
+  stopScreenWithCameraOverlay(): Promise<void> {
+    return this.stopScreenShare();
   }
 
   // ===== Audio utilities (parity) =====
   private audioContext: AudioContext | null = null;
   private primaryGainNode: GainNode | null = null;
   private secondaryGainNode: GainNode | null = null;
-  private localMeterTimer: ReturnType<typeof setInterval> | null = null;
+  /** The local meter while on: its callback and period, and the function that stops it. */
+  private localMeter: {
+    callback: (level: number) => void;
+    periodMs: number;
+    stop: () => void;
+  } | null = null;
   private mutedProbeStream: MediaStream | null = null;
-  private mutedProbeTimer: ReturnType<typeof setInterval> | null = null;
+  private stopMutedProbe: (() => void) | null = null;
   private lastVolume = 1;
   private gainInputStream: MediaStream | null = null;
+  // source of the volume chain, released on rebuild
+  private gainSourceNode: MediaStreamAudioSourceNode | null = null;
   // extra mic captured for mixing with screen-share system audio
   private mixMicStream: MediaStream | null = null;
 
   /** Set output volume (0..1) for local publishing stream. Installs the gain chain on first call. */
   async setVolumeLevel(level: number): Promise<void> {
     this.lastVolume = Math.max(0, Math.min(1, level));
+    await this.ensureLocalStream();
     if (!this.primaryGainNode) {
       await this.installGainNodeForLocalAudio();
     }
@@ -472,11 +569,6 @@ export class MediaManager extends Emitter<EventMap> {
    */
   private async installGainNodeForLocalAudio(): Promise<void> {
     if (!this.localStream) return;
-    // stop previous dedicated mic stream if exists
-    if (this.gainInputStream) {
-      for (const t of this.gainInputStream.getTracks()) t.stop();
-      this.gainInputStream = null;
-    }
     const audioTracks = this.localStream.getAudioTracks();
     if (audioTracks.length === 0) return;
     // Acquire a fresh mic-only stream for processing, honoring the selected mic
@@ -484,14 +576,18 @@ export class MediaManager extends Emitter<EventMap> {
       audio: this.audioConstraint(),
       video: false,
     });
+    // release the previous mic only once the new one opened: a failure keeps the audio going
+    for (const t of this.gainInputStream?.getTracks() ?? []) t.stop();
+    this.gainSourceNode?.disconnect();
+    this.primaryGainNode?.disconnect();
     this.gainInputStream = mic;
     if (!this.audioContext) this.audioContext = new AudioContext();
     const ctx = this.audioContext;
-    const source = ctx.createMediaStreamSource(mic);
+    this.gainSourceNode = ctx.createMediaStreamSource(mic);
     const destination = ctx.createMediaStreamDestination();
     this.primaryGainNode = ctx.createGain();
     this.primaryGainNode.gain.value = this.lastVolume;
-    source.connect(this.primaryGainNode).connect(destination);
+    this.gainSourceNode.connect(this.primaryGainNode).connect(destination);
     const processedTrack = destination.stream.getAudioTracks()[0];
     if (processedTrack) this.setLocalTrack(processedTrack);
   }
@@ -530,22 +626,36 @@ export class MediaManager extends Emitter<EventMap> {
     if (this.secondaryGainNode) this.secondaryGainNode.gain.value = enable ? 1 : 0;
   }
 
-  /** Enable simple audio level metering for the local stream. */
+  /** Enable simple audio level metering for the local stream; it follows the audio track. */
   async enableAudioLevelForLocalStream(
     callback: (level: number) => void,
     periodMs = 200
   ): Promise<void> {
     if (!this.localStream) return;
     this.disableAudioLevelForLocalStream();
-    this.localMeterTimer = this.meterStream(this.localStream, callback, periodMs);
+    this.localMeter = {
+      callback,
+      periodMs,
+      stop: this.meterStream(this.localStream, callback, periodMs),
+    };
   }
 
-  /** Meter RMS level of `stream` and invoke `callback` every `periodMs`; returns the timer. */
+  /** The local meter, when on, starts again on the current audio track. */
+  private remeterLocalAudio(): void {
+    if (!this.localMeter) return;
+    const { callback, periodMs } = this.localMeter;
+    void this.enableAudioLevelForLocalStream(callback, periodMs);
+  }
+
+  /**
+   * Meter RMS level of `stream` and invoke `callback` every `periodMs`; returns the function that
+   * stops it and disconnects its nodes.
+   */
   private meterStream(
     stream: MediaStream,
     callback: (level: number) => void,
     periodMs: number
-  ): ReturnType<typeof setInterval> {
+  ): () => void {
     if (!this.audioContext) this.audioContext = new AudioContext();
     const ctx = this.audioContext;
     const src = ctx.createMediaStreamSource(stream);
@@ -553,7 +663,7 @@ export class MediaManager extends Emitter<EventMap> {
     analyser.fftSize = 256;
     src.connect(analyser);
     const data = new Uint8Array(analyser.frequencyBinCount);
-    return setInterval(() => {
+    const timer = setInterval(() => {
       analyser.getByteTimeDomainData(data);
       // rough RMS
       let sum = 0;
@@ -564,13 +674,16 @@ export class MediaManager extends Emitter<EventMap> {
       const rms = Math.sqrt(sum / data.length);
       callback(rms);
     }, periodMs);
+    return () => {
+      clearInterval(timer);
+      src.disconnect();
+      analyser.disconnect();
+    };
   }
 
   disableAudioLevelForLocalStream(): void {
-    if (this.localMeterTimer) {
-      clearInterval(this.localMeterTimer);
-      this.localMeterTimer = null;
-    }
+    this.localMeter?.stop();
+    this.localMeter = null;
   }
 
   /** Probe mic while muted to notify if speaking. */
@@ -586,7 +699,7 @@ export class MediaManager extends Emitter<EventMap> {
     this.disableAudioLevelWhenMuted();
     this.mutedProbeStream = probe;
     // Meter the probe: localStream tracks are disabled while muted, so they read silence
-    this.mutedProbeTimer = this.meterStream(
+    this.stopMutedProbe = this.meterStream(
       probe,
       level => {
         callback(level > threshold);
@@ -600,14 +713,13 @@ export class MediaManager extends Emitter<EventMap> {
       for (const t of this.mutedProbeStream.getTracks()) t.stop();
       this.mutedProbeStream = null;
     }
-    if (this.mutedProbeTimer) {
-      clearInterval(this.mutedProbeTimer);
-      this.mutedProbeTimer = null;
-    }
+    this.stopMutedProbe?.();
+    this.stopMutedProbe = null;
   }
 
   /** Release every track, timer, listener and audio context this manager holds. Idempotent. */
   dispose(): void {
+    const released = !!this.localStream;
     this.disableAudioLevelForLocalStream();
     this.disableAudioLevelWhenMuted();
     this.clearBlackVideoTrackTimer();
@@ -637,6 +749,7 @@ export class MediaManager extends Emitter<EventMap> {
     this.screenVideoTrack = null;
     this.screenShareAudioTrack = null;
     this.cameraOverlayTrack = null;
+    this.overlayCamVideo = null;
     try {
       this.audioContext?.close().catch(() => {
         // ignore
@@ -645,6 +758,7 @@ export class MediaManager extends Emitter<EventMap> {
       // ignore
     }
     this.audioContext = null;
+    this.gainSourceNode = null;
     this.primaryGainNode = null;
     this.secondaryGainNode = null;
     try {
@@ -653,6 +767,8 @@ export class MediaManager extends Emitter<EventMap> {
       // ignore without mediaDevices
     }
     if (this.localVideo) this.localVideo.srcObject = null;
+    // controls showing the local tracks repaint from the released state
+    if (released) this.emit("local_tracks_changed", undefined);
   }
 
   /** Single track-swap point: applies stored pause state, keeps one track per kind, notifies. */
@@ -664,6 +780,7 @@ export class MediaManager extends Emitter<EventMap> {
     for (const t of prev) stream.removeTrack(t);
     stream.addTrack(track);
     if (this.localVideo && this.localVideo.srcObject !== stream) this.localVideo.srcObject = stream;
+    if (kind === "audio") this.remeterLocalAudio();
     this.emit("local_tracks_changed", undefined);
     const stop = () => {
       for (const t of prev) {

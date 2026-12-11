@@ -75,7 +75,7 @@ describe('overlay and audio utilities', () => {
 
     // @ts-expect-error mock
     global.AudioContext = vi.fn(() => ({
-      createMediaStreamSource: vi.fn(() => ({ connect: vi.fn() })),
+      createMediaStreamSource: vi.fn(() => ({ connect: vi.fn(), disconnect: vi.fn() })),
       createAnalyser: vi.fn(() => ({
         fftSize: 256,
         frequencyBinCount: 128,

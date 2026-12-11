@@ -76,7 +76,7 @@ describe('signaling parity sends correct commands', () => {
     ];
     await tick();
     await session.requestVideoTrackAssignments();
-    await session.assignVideoTrack('vId', true);
+    await session.assignVideoTrack('vId', 'p1', true);
     await session.updateVideoTrackAssignments(0, 10);
     await session.setMaxVideoTrackCount(6);
 

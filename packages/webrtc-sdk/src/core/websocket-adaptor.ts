@@ -1,5 +1,8 @@
 import { Logger, type LogLevel } from "../utils/logger.js";
 
+/** A connection attempt not open by then is abandoned like a failed one. */
+const CONNECT_TIMEOUT_MS = 10_000;
+
 /**
  * Configuration options for {@link WebSocketAdaptor}.
  */
@@ -18,6 +21,7 @@ export class WebSocketAdaptor {
   private opts: WebSocketAdaptorOptions;
   private log: Logger;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
+  private connectTimer: ReturnType<typeof setTimeout> | undefined;
 
   /**
    * Create a new WebSocket adaptor.
@@ -50,8 +54,14 @@ export class WebSocketAdaptor {
     this.log.info("connecting to websocket %s", this.opts.websocketURL);
     const ws = new WebSocket(this.opts.websocketURL);
     this.ws = ws;
+    this.connectTimer = setTimeout(() => {
+      this.log.warn("websocket did not open in %d ms", CONNECT_TIMEOUT_MS);
+      this.close();
+      this.opts.onEvent("closed", undefined);
+    }, CONNECT_TIMEOUT_MS);
 
     ws.onopen = () => {
+      clearTimeout(this.connectTimer);
       this.log.info("websocket connected");
       this.startPing();
       this.opts.onEvent("initialized");
@@ -78,6 +88,7 @@ export class WebSocketAdaptor {
     };
 
     ws.onclose = ev => {
+      clearTimeout(this.connectTimer);
       this.clearPing();
       this.log.warn("websocket closed");
       this.opts.onEvent("closed", ev);
@@ -104,6 +115,7 @@ export class WebSocketAdaptor {
 
   /** User-initiated close: the socket is detached first, so no closed/error event follows. */
   close(): void {
+    clearTimeout(this.connectTimer);
     this.clearPing();
     const ws = this.ws;
     if (!ws) return;

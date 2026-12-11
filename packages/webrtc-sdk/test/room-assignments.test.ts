@@ -54,12 +54,13 @@ describe('room and assignments signaling', () => {
     const room = await playing;
     ws.sent.length = 0; // drop getIceServerConfig and play
     await room.requestVideoTrackAssignments();
-    await room.assignVideoTrack('trackA', true);
+    // pin: streamId is the participant put on the video track, as v1 sends it
+    await room.assignVideoTrack('trackA', 'participant1', true);
     await room.updateVideoTrackAssignments(10, 5);
     await room.setMaxVideoTrackCount(9);
     expect(ws.sent).toEqual([
       { command: 'getVideoTrackAssignmentsCommand', streamId: 'main' },
-      { command: 'assignVideoTrackCommand', streamId: 'main', videoTrackId: 'trackA', enabled: true },
+      { command: 'assignVideoTrackCommand', streamId: 'participant1', videoTrackId: 'trackA', enabled: true },
       { command: 'updateVideoTrackAssignmentsCommand', streamId: 'main', offset: 10, size: 5 },
       { command: 'setMaxVideoTrackCountCommand', streamId: 'main', maxTrackCount: 9 },
     ]);
