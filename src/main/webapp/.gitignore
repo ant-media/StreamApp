@@ -1,2 +1,11 @@
-*-v2.html
-v2/
+# copied from packages/webrtc-sdk/examples by npm run compile
+/samples/index.html
+/samples/publish.html
+/samples/play.html
+/samples/conference.html
+/samples/data-channel.html
+/samples/common.js
+/samples/samples.js
+/samples/img/
+/samples/ui/
+/samples/sdk/

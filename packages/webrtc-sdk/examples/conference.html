@@ -1,0 +1,268 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Conference · Ant Media WebRTC SDK samples</title>
+<meta name="description" content="Meet in a room with many participants: video tiles, pinning, paging and chat with the Ant Media WebRTC SDK.">
+<script src="ui/theme.js"></script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="ui/ui.css">
+</head>
+<body>
+<ams-topbar></ams-topbar>
+
+<main class="wrap">
+  <nav class="crumb" aria-label="Breadcrumb">
+    <a href="index.html"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 12H5M11 6l-6 6 6 6"/></svg>Samples</a><span aria-hidden="true">/</span><h1>Conference</h1>
+  </nav>
+
+  <div class="studio">
+    <div>
+      <ams-tiles>
+        <div class="overlay tl"><ams-state-pill></ams-state-pill></div>
+        <div class="overlay bl"><span class="glass mono" id="rid-tag"></span></div>
+        <div class="dock">
+          <ams-mic-button></ams-mic-button>
+          <ams-camera-button></ams-camera-button>
+          <ams-screen-button></ams-screen-button>
+          <span class="sep"></span>
+          <button class="go" id="go" type="button">Join</button>
+        </div>
+      </ams-tiles>
+      <ams-session-rail></ams-session-rail>
+      <ams-event-log></ams-event-log>
+    </div>
+
+    <ams-tabs>
+      <div class="pane" data-tab="Room">
+        <div class="field"><label for="rid">Room name</label>
+          <div class="input"><input id="rid" class="mono" spellcheck="false" autocomplete="off"></div></div>
+        <div class="field"><label for="name">Your name</label>
+          <div class="input"><input id="name" spellcheck="false" autocomplete="off"></div></div>
+        <div class="field"><label for="invite">Invite link</label>
+          <div class="input"><input id="invite" class="mono" readonly>
+            <button class="mini" id="copy-invite" type="button" aria-label="Copy invite link" title="Copy"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg></button>
+            <a class="mini" id="open-invite" target="_blank" rel="noopener" aria-label="Open invite link in a new tab" title="Open in a new tab"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6M20 4l-9 9"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg></a></div>
+          <p class="hint">Open it in another tab, or send it to someone, to meet in this room.</p></div>
+        <div class="field"><label for="per-page">Videos per page</label>
+          <div class="input"><select id="per-page" class="mono">
+            <option>2</option><option>4</option><option selected>6</option><option>9</option>
+          </select><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></div>
+          <p class="hint">The server sends only this many videos. The arrows on the room move through everyone.</p></div>
+        <p class="hint">Who is on which video, the microphone and camera notices and the chat travel over data channels, so the server application must have data channels enabled.</p>
+      </div>
+      <div class="pane" data-tab="People"><ams-people></ams-people></div>
+      <div class="pane" data-tab="Chat">
+        <ams-chat>
+          <div class="empty">
+            <span class="avatar"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v11H9l-5 4z"/></svg></span>
+            <p>Messages to everyone in the room appear here.</p>
+          </div>
+        </ams-chat>
+      </div>
+      <div class="pane" data-tab="Devices"><ams-devices></ams-devices></div>
+      <div class="pane" data-tab="Code">
+        <ams-code></ams-code>
+        <p class="hint">This page's own script, as it runs.</p>
+      </div>
+    </ams-tabs>
+  </div>
+</main>
+
+<script type="module">
+  import { WebRTCClient, generateRandomString } from "./sdk/index.js";
+  import { websocketURL, streamLink, explain, codeOf, logFailures, cameraPreview } from "./common.js";
+  import { copy } from "./ui/copy.js";
+  import "./ui/ams-topbar.js";
+  import "./ui/ams-tiles.js";
+  import "./ui/ams-state-pill.js";
+  import "./ui/ams-toggle-buttons.js";
+  import "./ui/ams-screen-button.js";
+  import "./ui/ams-session-rail.js";
+  import "./ui/ams-event-log.js";
+  import "./ui/ams-tabs.js";
+  import "./ui/ams-people.js";
+  import "./ui/ams-chat.js";
+  import "./ui/ams-devices.js";
+  import "./ui/ams-code.js";
+
+  const $ = (selector) => document.querySelector(selector);
+  const [tiles, people, chat, log, go, rid, nick, invite, perPage, tag] = [
+    "ams-tiles", "ams-people", "ams-chat", "ams-event-log", "#go", "#rid", "#name", "#invite", "#per-page", "#rid-tag",
+  ].map($);
+
+  // your own tile is the camera preview
+  const client = new WebRTCClient({ websocketURL, localVideo: tiles.own.video });
+  window.adaptor = client;
+  for (const control of document.querySelectorAll("ams-mic-button, ams-camera-button, ams-screen-button, ams-devices")) {
+    control.client = client;
+  }
+  const logFailure = logFailures(client, log);
+  const { preview, showPicture } = cameraPreview(client, tiles.own);
+
+  // one publish id per page load
+  const myId = generateRandomString(12);
+  tiles.myId = myId;
+
+  // ---- room name, invite link, videos per page
+  function showRoom() {
+    const roomId = rid.value.trim();
+    tag.textContent = roomId;
+    tag.hidden = !roomId;
+    invite.value = new URL(streamLink("conference.html", roomId), location.href).href;
+    $("#open-invite").href = invite.value;
+    paint();
+  }
+  rid.oninput = showRoom;
+  nick.oninput = () => paint();
+  $("#copy-invite").onclick = (e) => copy(e.currentTarget, invite.value);
+  perPage.onchange = () => (tiles.perPage = Number(perPage.value));
+
+  // ---- who is here: id → { name, micMuted, cameraOff }, without you
+  const participants = new Map();
+  const json = (text) => {
+    try {
+      return JSON.parse(text);
+    } catch {
+      return null;
+    }
+  };
+  // who you pinned: your choice, kept here; dropped when they leave, or you do
+  let pinned = "";
+  function show() {
+    if (!participants.has(pinned)) pinned = "";
+    tiles.pinned = people.pinned = pinned;
+    tiles.people = participants;
+    people.people = participants;
+  }
+  people.addEventListener("ams-pin", (e) => {
+    pinned = e.detail;
+    show();
+  });
+
+  // asked again whenever someone comes or goes
+  async function refresh() {
+    const playing = room;
+    playing.requestVideoTrackAssignments().catch((e) => logFailure(codeOf(e), "requestVideoTrackAssignments()"));
+    try {
+      // ponytail: the first 100 participants only; page with getSubtracks' offset for larger rooms
+      const { subtrackList } = await client.getSubtracks(playing.streamId, "", 0, 100);
+      if (playing !== room) return;
+      participants.clear();
+      for (const { streamId, name, metaData } of subtrackList.map((entry) => JSON.parse(entry))) {
+        const state = json(metaData) ?? {};
+        if (streamId !== myId) participants.set(streamId, { name: name || streamId, micMuted: !!state.isMicMuted, cameraOff: state.isCameraOn === false });
+      }
+      show();
+    } catch (e) {
+      logFailure(codeOf(e), "getSubtracks()");
+    }
+  }
+
+  // ---- microphone and camera notices, as Ant Media's conference app sends them
+  const notices = {
+    MIC_MUTED: { micMuted: true },
+    MIC_UNMUTED: { micMuted: false },
+    CAM_TURNED_OFF: { cameraOff: true },
+    CAM_TURNED_ON: { cameraOff: false },
+  };
+  function hear({ data }) {
+    const { eventType, streamId } = json(data) ?? {};
+    const person = participants.get(streamId);
+    if (!person || !Object.hasOwn(notices, eventType)) return;
+    Object.assign(person, notices[eventType]);
+    show();
+  }
+
+  // yours: a notice for who is here, the metadata for who joins later; again on each start, a reconnect's too
+  const mine = () => ({ micMuted: client.media.micMuted, cameraOff: client.media.cameraOff });
+  const metaData = ({ micMuted, cameraOff }) => JSON.stringify({ isMicMuted: micMuted, isCameraOn: !cameraOff });
+  let heard; // what the others last heard, set on join
+  function announce(started = false) {
+    if (!me || (!started && me.state !== "live")) return;
+    const now = mine();
+    const changes = [
+      now.micMuted !== heard.micMuted && (now.micMuted ? "MIC_MUTED" : "MIC_UNMUTED"),
+      now.cameraOff !== heard.cameraOff && (now.cameraOff ? "CAM_TURNED_OFF" : "CAM_TURNED_ON"),
+    ].filter(Boolean);
+    if (!started && !changes.length) return;
+    heard = now;
+    for (const eventType of changes) {
+      me.sendData(JSON.stringify({ streamId: myId, eventType })).catch((e) => logFailure(codeOf(e), eventType));
+    }
+    me.updateStreamMetaData(metaData(now));
+  }
+  for (const event of ["local_track_paused", "local_track_resumed", "local_tracks_changed"]) client.on(event, () => announce());
+
+  // ---- the room: publish into it, then play it
+  const views = document.querySelectorAll("ams-state-pill, ams-session-rail, ams-event-log");
+  let me = null;
+  let room = null;
+  const offs = [];
+
+  function paint() {
+    go.textContent = me ? "Leave" : "Join";
+    go.classList.toggle("end", !!me);
+    go.disabled = !me && !(rid.value.trim() && nick.value.trim());
+    rid.disabled = nick.disabled = !!me;
+  }
+
+  // a session the server ended, not one whose source stopped: leave
+  const whenEnded = (session, finished) => session.on(finished, () => session.state === "ended" && leave());
+
+  async function join() {
+    const roomId = rid.value.trim();
+    const name = nick.value.trim();
+    heard = mine();
+    log.add("publish()", roomId);
+    me = window.publishSession = client.publish(myId, { roomId, streamName: name, metaData: metaData(heard) });
+    offs.push(me.on("publish_started", () => announce(true)), whenEnded(me, "publish_finished"));
+    views.forEach((view) => (view.session = me));
+    chat.author = { session: me, name };
+    if (!client.media.getLocalStream()) tiles.own.setPlaceholder("Opening your camera…");
+    paint();
+    try {
+      await me.ready();
+      showPicture(); // the publish opened the camera itself if the preview had not
+      log.add("play()", roomId);
+      room = window.playSession = client.play(roomId, { roomId, userPublishId: myId });
+      offs.push(room.on("play_started", refresh), room.on("track_list_updated", refresh), room.on("data_received", hear), whenEnded(room, "play_finished"));
+      for (const view of [tiles, people, chat]) view.session = room;
+      await room.ready();
+    } catch (e) {
+      log.add("ready() rejected", e.code);
+      // Leave during the start cancels it: nothing went wrong
+      if (e.code !== "stream_stopped") leave(explain(e.code, "The room could not be joined"), { label: "Retry", run: join });
+    }
+  }
+
+  // stop both, then release the camera and microphone; your tile says why
+  async function leave(text = "You left the room", action = { label: "Open camera", run: preview }) {
+    if (!me) return;
+    const sessions = [me, room].filter(Boolean);
+    me = room = null;
+    offs.splice(0).forEach((off) => off());
+    for (const view of [tiles, people, chat]) view.session = null;
+    chat.author = null;
+    participants.clear();
+    show();
+    paint();
+    await Promise.all(sessions.map((session) => session.stop()));
+    if (me) return; // joined again meanwhile: that publish has the camera
+    client.media.dispose();
+    tiles.own.setPlaceholder(text, action);
+  }
+  go.onclick = () => (me ? leave() : join());
+
+  // ?id= (the invite link) fills the room name; joining is yours to do
+  rid.value = new URLSearchParams(location.search).get("id") || "room1";
+  nick.value = `Guest ${Math.floor(100 + Math.random() * 900)}`;
+  tiles.perPage = Number(perPage.value);
+  showRoom();
+  preview();
+</script>
+</body>
+</html>
