@@ -29,7 +29,7 @@ const adaptor = new WebRTCAdaptor({
 The same in v2:
 
 ```ts
-import { WebRTCClient } from "@antmedia/webrtc-sdk";
+import { WebRTCClient } from "webrtc-sdk";
 
 const client = new WebRTCClient({
   websocketURL,

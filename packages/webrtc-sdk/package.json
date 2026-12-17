@@ -1,5 +1,5 @@
 {
-  "name": "@antmedia/webrtc-sdk",
+  "name": "webrtc-sdk",
   "version": "2.0.0-beta.1",
   "private": true,
   "description": "TypeScript WebRTC SDK for implementing a front end using Ant Media Server.",

@@ -17,14 +17,14 @@ The build writes an ES module and its type declarations to `dist/`. Import it by
 import { WebRTCClient } from "./webrtc-sdk/dist/index.js";
 ```
 
-Or run `npm pack` after the build and install the tarball it creates in your project. The package name is `@antmedia/webrtc-sdk`, which is what the examples below import.
+Or run `npm pack` after the build and install the tarball it creates in your project. The package name is `webrtc-sdk`, which is what the examples below import.
 
 ## Quick start
 
 Publish a camera stream:
 
 ```ts
-import { WebRTCClient } from "@antmedia/webrtc-sdk";
+import { WebRTCClient } from "webrtc-sdk";
 
 const client = new WebRTCClient({
   websocketURL: "wss://your-server:5443/LiveApp/websocket",
@@ -38,7 +38,7 @@ console.log("publishing", session.streamId);
 Play it on another page:
 
 ```ts
-import { WebRTCClient } from "@antmedia/webrtc-sdk";
+import { WebRTCClient } from "webrtc-sdk";
 
 const viewer = new WebRTCClient({ websocketURL: "wss://your-server:5443/LiveApp/websocket" });
 const playing = await viewer
@@ -49,7 +49,7 @@ const playing = await viewer
 The same calls can be written listeners first: take the session, attach listeners, then wait for it.
 
 ```ts
-import { SDKError } from "@antmedia/webrtc-sdk";
+import { SDKError } from "webrtc-sdk";
 
 const session = client.publish("stream1", { token: "<publish token>" });
 session.on("data_channel_opened", () => console.log("data channel open"));

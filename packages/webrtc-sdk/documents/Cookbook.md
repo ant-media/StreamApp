@@ -23,7 +23,7 @@ Recipes for common tasks. Each one stands on its own. Unless a recipe creates it
 Pass the token in the publish options. The first publish opens the camera and microphone with `mediaConstraints` (default `{ video: true, audio: true }`).
 
 ```ts
-import { SDKError, WebRTCClient } from "@antmedia/webrtc-sdk";
+import { SDKError, WebRTCClient } from "webrtc-sdk";
 
 const client = new WebRTCClient({
   websocketURL,
@@ -385,7 +385,7 @@ With `autoReconnect: false`, nothing is recovered: not the socket, not the strea
 `ready()` rejects with an `SDKError`. The session is then `ended`; start a new one to try again.
 
 ```ts
-import { SDKError } from "@antmedia/webrtc-sdk";
+import { SDKError } from "webrtc-sdk";
 
 const session = client.play("stream1", { remoteVideo });
 try {
@@ -411,7 +411,7 @@ Publishing or playing an id that is already active on the same client rejects at
 Call `stop()` before the stream is live. `ready()` then rejects with `stream_stopped`, and no finished event fires.
 
 ```ts
-import { SDKError } from "@antmedia/webrtc-sdk";
+import { SDKError } from "webrtc-sdk";
 
 const session = client.publish("stream1");
 const timer = setTimeout(() => void session.stop(), 5000);
@@ -464,7 +464,7 @@ Without your own `iceServers`, the client starts with `stun:stun1.l.google.com:1
 Create a `MediaManager` yourself and pass it to each client, for example to show a preview before connecting, or to publish the same camera to two servers.
 
 ```ts
-import { MediaManager, WebRTCClient } from "@antmedia/webrtc-sdk";
+import { MediaManager, WebRTCClient } from "webrtc-sdk";
 
 const media = new MediaManager({
   mediaConstraints: { video: true, audio: true },
