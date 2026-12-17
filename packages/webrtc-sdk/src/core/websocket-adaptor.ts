@@ -1,52 +1,37 @@
 import { Logger, type LogLevel } from "../utils/logger.js";
 
-import { Emitter } from "./emitter.js";
-import type { EventMap } from "./events.js";
-
-/**
- * Minimal interface implemented by the signaling transport.
- */
-export interface IWebSocketAdaptor {
-  isConnected(): boolean;
-  isConnecting(): boolean;
-  send(text: string): void;
-  close(): void;
-}
+/** A connection attempt not open by then is abandoned like a failed one. */
+const CONNECT_TIMEOUT_MS = 10_000;
 
 /**
  * Configuration options for {@link WebSocketAdaptor}.
  */
 export interface WebSocketAdaptorOptions {
-  websocketURL?: string;
-  httpEndpointUrl?: string;
-  webrtcadaptor: { notifyEventListeners: (info: string, obj?: unknown) => void };
+  websocketURL: string;
+  /** Called with `initialized`, `closed`, `error` and the command of every server frame. */
+  onEvent: (info: string, obj?: unknown) => void;
   debug?: boolean | LogLevel;
 }
 
 /**
- * Thin wrapper around WebSocket that adapts Ant Media's signaling protocol
- * and emits typed events to the adaptor.
+ * Thin wrapper around WebSocket that adapts Ant Media's signaling protocol.
  */
-export class WebSocketAdaptor extends Emitter<EventMap> implements IWebSocketAdaptor {
+export class WebSocketAdaptor {
   private ws?: WebSocket;
-  private connecting = false;
-  private connected = false;
   private opts: WebSocketAdaptorOptions;
   private log: Logger;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
+  private connectTimer: ReturnType<typeof setTimeout> | undefined;
 
   /**
    * Create a new WebSocket adaptor.
    */
   constructor(opts: WebSocketAdaptorOptions) {
-    super();
     this.opts = opts;
     this.log = new Logger(
       typeof opts.debug === "string" ? opts.debug : opts.debug ? "debug" : "info"
     );
-    if (opts.websocketURL || opts.httpEndpointUrl) {
-      this.init();
-    }
+    this.connect();
   }
 
   private startPing(): void {
@@ -63,20 +48,23 @@ export class WebSocketAdaptor extends Emitter<EventMap> implements IWebSocketAda
     }
   }
 
-  private init(): void {
-    if (!this.opts.websocketURL) return;
-    this.connecting = true;
-    this.connected = false;
+  /** Open a socket unless one is already connecting or open. */
+  connect(): void {
+    if (this.isConnected() || this.isConnecting()) return;
     this.log.info("connecting to websocket %s", this.opts.websocketURL);
     const ws = new WebSocket(this.opts.websocketURL);
     this.ws = ws;
+    this.connectTimer = setTimeout(() => {
+      this.log.warn("websocket did not open in %d ms", CONNECT_TIMEOUT_MS);
+      this.close();
+      this.opts.onEvent("closed", undefined);
+    }, CONNECT_TIMEOUT_MS);
 
     ws.onopen = () => {
-      this.connected = true;
-      this.connecting = false;
+      clearTimeout(this.connectTimer);
       this.log.info("websocket connected");
       this.startPing();
-      this.opts.webrtcadaptor.notifyEventListeners("initialized");
+      this.opts.onEvent("initialized");
     };
 
     ws.onmessage = ev => {
@@ -84,7 +72,7 @@ export class WebSocketAdaptor extends Emitter<EventMap> implements IWebSocketAda
       try {
         const obj = JSON.parse(ev.data);
         if (obj && obj.command) {
-          this.opts.webrtcadaptor.notifyEventListeners(obj.command, obj);
+          this.opts.onEvent(obj.command, obj);
         }
       } catch (e) {
         this.log.warn("ws message parse failed", e);
@@ -92,51 +80,47 @@ export class WebSocketAdaptor extends Emitter<EventMap> implements IWebSocketAda
     };
 
     ws.onerror = e => {
-      this.connected = false;
-      this.connecting = false;
       this.clearPing();
       this.log.error("websocket error", e);
-      this.opts.webrtcadaptor.notifyEventListeners("error", {
-        error: "WebSocketNotConnected",
-        message: "websocket error",
-      });
+      // reported like a server error frame; the close that follows starts the reconnect
+      const frame = { definition: "WebSocketNotConnected" };
+      this.opts.onEvent("error", frame);
     };
 
     ws.onclose = ev => {
-      this.connected = false;
-      this.connecting = false;
+      clearTimeout(this.connectTimer);
       this.clearPing();
       this.log.warn("websocket closed");
-      this.opts.webrtcadaptor.notifyEventListeners("closed", ev);
+      this.opts.onEvent("closed", ev);
     };
   }
 
   isConnected(): boolean {
-    return this.connected;
+    return this.ws?.readyState === WebSocket.OPEN;
   }
 
   isConnecting(): boolean {
-    return this.connecting;
+    return this.ws?.readyState === WebSocket.CONNECTING;
   }
 
-  send(text: string): void {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+  send(text: string): boolean {
+    if (this.ws?.readyState !== WebSocket.OPEN) {
       this.log.warn("send while not connected");
-      try {
-        this.ws?.send(text);
-      } catch {}
-      this.opts.webrtcadaptor.notifyEventListeners("error", {
-        error: "WebSocketNotConnected",
-        message: text,
-      });
-      return;
+      return false;
     }
     this.log.debug("send: %s", text);
     this.ws.send(text);
+    return true;
   }
 
+  /** User-initiated close: the socket is detached first, so no closed/error event follows. */
   close(): void {
+    clearTimeout(this.connectTimer);
     this.clearPing();
-    this.ws?.close();
+    const ws = this.ws;
+    if (!ws) return;
+    this.ws = undefined;
+    ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
+    ws.close();
   }
 }

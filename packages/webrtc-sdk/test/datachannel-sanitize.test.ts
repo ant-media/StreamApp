@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { WebRTCClient } from '../src/core/webrtc-client.js';
+import { WebRTCClient } from '../src/client/webrtc-client.js';
 
 describe('data channel sanitize option', () => {
   beforeEach(() => {

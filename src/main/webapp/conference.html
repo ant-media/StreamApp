@@ -727,7 +727,7 @@
 	}
 
 	var mediaConstraints = {
-		video: !dcOnly ? { width: { min: 176, max: 360 } } : !dcOnly,
+		video: !dcOnly ? { width: { exact: 1280 }, height: { exact: 720 } } : !dcOnly,
 		audio: !dcOnly
 	};
 
