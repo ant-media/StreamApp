@@ -4,12 +4,22 @@ on:
   push:
     tags:
       - ams-v**
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to publish, e.g. ams-v3.2.0'
+        required: true
 
 jobs:
   publish-npmjs:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v3
+        with:
+          ref: ${{ inputs.tag }}
       - uses: actions/setup-node@v3
         with:
           node-version: '16.x'
@@ -21,12 +31,17 @@ jobs:
           distribution: 'adopt'
       - name: Get the version
         id: get_version
-        run: echo "VERSION=$(echo ${GITHUB_REF##*/} | cut -d v -f 2)" >> $GITHUB_OUTPUT
+        env:
+          REF: ${{ inputs.tag || github.ref }}
+        run: echo "VERSION=$(echo ${REF##*/} | cut -d v -f 2)" >> $GITHUB_OUTPUT
       - run: npm install
       - run: npm test
       - run: npm run compile
       - run: npm version ${{steps.get_version.outputs.VERSION}} --no-git-tag-version
+      # trusted publishing needs npm >= 11.5.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.x'
+          registry-url: 'https://registry.npmjs.org'
       - run: npm publish
-        env:
-          NODE_AUTH_TOKEN: ${{secrets.NPM_TOKEN}}
 
