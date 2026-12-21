@@ -43,5 +43,7 @@ jobs:
         with:
           node-version: '24.x'
           registry-url: 'https://registry.npmjs.org'
+      # registry rejects hard links in node_modules
+      - run: rm -rf packages/webrtc-sdk/node_modules coverage
       - run: npm publish
 
