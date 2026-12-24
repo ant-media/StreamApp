@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { WebRTCClient } from '../src/core/webrtc-client.js';
+import { WebRTCClient } from '../src/client/webrtc-client.js';
 
 // Provide MediaStream in Node if missing
 if (typeof (global as any).MediaStream === 'undefined') {
@@ -18,6 +18,7 @@ try {
           ms.getAudioTracks = () => [];
           return ms as MediaStream;
         }),
+        enumerateDevices: vi.fn(async () => []),
       },
     },
     configurable: true,
@@ -45,15 +46,17 @@ class MockPC {
 describe('WebRTCClient publish flow', () => {
   it('sends publish then takeConfiguration after start', async () => {
     const sent: any[] = [];
-    const adaptor = new WebRTCClient({ websocketURL: 'wss://x', isPlayMode: false, mediaConstraints: { video: false, audio: false } });
+    const adaptor = new WebRTCClient({ websocketURL: 'wss://x', mediaConstraints: { video: false, audio: false } });
     // @ts-ignore access private
-    adaptor['ws'] = { send: (t: string) => sent.push(JSON.parse(t)) } as any;
+    adaptor['ws'] = { send: (t: string) => sent.push(JSON.parse(t)), isConnected: () => true } as any;
 
     // Simulate initialized
     // @ts-ignore
-    adaptor['notify']('initialized', undefined as any);
+    adaptor['handleTransportEvent']('initialized', undefined as any);
 
-    await adaptor.publish('s1');
+    // resolves only on publish_started, which this test does not send
+    const publishing = adaptor.publish('s1').ready().catch(() => {});
+    await new Promise((r) => setTimeout(r, 0));
     // find first publish ignoring the initial getIceServerConfig
     const firstPublish = sent.find((m) => m.command === 'publish');
     expect(firstPublish).toBeTruthy();
@@ -61,7 +64,7 @@ describe('WebRTCClient publish flow', () => {
 
     // Simulate server start
     // @ts-ignore
-    adaptor['notify']('start', { streamId: 's1' } as any);
+    adaptor['handleTransportEvent']('start', { streamId: 's1' } as any);
 
     // wait a tick for async offer path
     await new Promise((r) => setTimeout(r, 0));
@@ -71,5 +74,7 @@ describe('WebRTCClient publish flow', () => {
     expect(msg).toBeTruthy();
     expect(msg.streamId).toBe('s1');
     expect(msg.type).toBe('offer');
+    adaptor.close();
+    await publishing;
   });
 });

@@ -1,0 +1,43 @@
+// The gallery (index.html) is built from this list. `thumb` names a drawn thumbnail in ui/ams-sample-card.js.
+export const samples = [
+  {
+    id: "publish",
+    section: "essentials",
+    title: "Publish",
+    description: "Go live from your camera, microphone or screen.",
+    tags: ["publish()", "client.media"],
+    href: "publish.html",
+    thumb: "live",
+    status: "ready",
+  },
+  {
+    id: "play",
+    section: "essentials",
+    title: "Play",
+    description: "Watch a stream with sub-second delay and pick its quality.",
+    tags: ["play()", "forceStreamQuality()"],
+    href: "play.html",
+    thumb: "play",
+    status: "ready",
+  },
+  {
+    id: "conference",
+    section: "essentials",
+    title: "Conference",
+    description: "Meet in a room: everyone's video, pinning, paging and chat.",
+    tags: ["roomId", "newTrackAvailable"],
+    href: "conference.html",
+    thumb: "grid",
+    status: "ready",
+  },
+  {
+    id: "data-channel",
+    section: "essentials",
+    title: "Data channel",
+    description: "Chat and send files without any camera or microphone.",
+    tags: ["dataOnly", "sendData()"],
+    href: "data-channel.html",
+    thumb: "chat",
+    status: "ready",
+  },
+];
