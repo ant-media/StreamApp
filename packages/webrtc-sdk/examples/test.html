@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Connection test · Ant Media WebRTC SDK samples</title>
+<meta name="description" content="Check in 30 seconds if your connection to an Ant Media Server is good enough for live video.">
+<script src="ui/theme.js"></script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="ui/ui.css">
+</head>
+<body>
+<ams-topbar></ams-topbar>
+
+<main class="wrap">
+  <nav class="crumb" aria-label="Breadcrumb">
+    <a href="index.html"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 12H5M11 6l-6 6 6 6"/></svg>Samples</a><span aria-hidden="true">/</span><h1>Connection test</h1>
+  </nav>
+
+  <div class="studio">
+    <div>
+      <ams-stage remote>
+        <div class="overlay tl"><ams-state-pill></ams-state-pill></div>
+        <div class="overlay bl"><span class="glass mono" id="sid-tag" hidden></span></div>
+        <div class="dock">
+          <ams-sound-button></ams-sound-button>
+          <span class="sep"></span>
+          <button class="go" id="go" type="button">Start test</button>
+        </div>
+      </ams-stage>
+      <div class="rail" id="progress" hidden><progress aria-label="Test progress"></progress><span></span></div>
+      <section class="result" id="result" aria-label="Result" hidden>
+        <p role="status"></p>
+        <table>
+          <thead><tr><td></td><th scope="col">Upload</th><th scope="col">Download</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </section>
+      <ams-session-rail></ams-session-rail>
+      <ams-event-log></ams-event-log>
+    </div>
+
+    <ams-tabs>
+      <div class="pane" data-tab="Test">
+        <div class="field"><label for="server">Server</label>
+          <div class="input"><input id="server" class="mono" type="url" required pattern="wss?://.+" spellcheck="false" autocomplete="off"></div>
+          <p class="hint">Any Ant Media Server app: wss://host:5443/App/websocket</p></div>
+        <div class="field"><label for="token">Token <span>(optional)</span></label>
+          <div class="input"><input id="token" placeholder="Only if the app requires one" spellcheck="false" autocomplete="off"></div></div>
+        <p class="hint">Sends your camera and microphone to the server, plays them back from it, and measures both directions for 30 seconds. The sound starts muted: use headphones to hear yourself.</p>
+      </div>
+      <div class="pane" data-tab="Devices"><ams-devices></ams-devices></div>
+      <div class="pane" data-tab="Stats">
+        <h2>Upload</h2><ams-stats id="upload"></ams-stats>
+        <h2>Download</h2><ams-stats id="download" viewer></ams-stats>
+      </div>
+      <div class="pane" data-tab="Code">
+        <ams-code></ams-code>
+        <p class="hint">This page's own script, as it runs.</p>
+      </div>
+    </ams-tabs>
+  </div>
+</main>
+
+<script type="module">
+  import { WebRTCClient, MediaManager } from "./sdk/index.js";
+  import { websocketURL, newStreamId, explain, codeOf, logFailures } from "./common.js";
+  import { rows, summarize, judge, verdict } from "./connection-result.js";
+  import { mark } from "./ui/icons.js";
+  import "./ui/ams-topbar.js";
+  import "./ui/ams-stage.js";
+  import "./ui/ams-state-pill.js";
+  import "./ui/ams-sound-button.js";
+  import "./ui/ams-session-rail.js";
+  import "./ui/ams-event-log.js";
+  import "./ui/ams-tabs.js";
+  import "./ui/ams-devices.js";
+  import "./ui/ams-stats.js";
+  import "./ui/ams-code.js";
+
+  const SECONDS = 30;
+
+  const $ = (selector) => document.querySelector(selector);
+  const [stage, pill, rail, log, upload, download, go, server, token, tag, progress, result] = [
+    "ams-stage", "ams-state-pill", "ams-session-rail", "ams-event-log", "#upload", "#download", "#go", "#server", "#token", "#sid-tag", "#progress", "#result",
+  ].map($);
+
+  // the page's own, so the chosen devices outlive the clients, which are new for each test
+  const media = new MediaManager({});
+  logFailures(media, log);
+  $("ams-devices").client = { media, on: (event, fn) => media.on(event, fn) };
+
+  // your own voice comes back: muted until asked for
+  stage.video.muted = true;
+  $("ams-sound-button").video = stage.video;
+
+  // ---- the test: publish, play the same stream back, measure while both are live
+  let test = null; // the one running: { clients, timer, upload, download }, the last two its samples
+
+  function paint() {
+    go.textContent = test ? "Stop" : "Start test";
+    go.classList.toggle("end", !!test);
+    server.disabled = token.disabled = !!test;
+    tag.hidden = !test;
+    progress.hidden = !test?.timer;
+  }
+
+  async function start() {
+    result.hidden = true;
+    if (!server.checkValidity()) {
+      stage.setPlaceholder("The server address must look like wss://host:5443/App/websocket", { label: "Retry", run: start });
+      return;
+    }
+    const id = (tag.textContent = newStreamId());
+    const options = { token: token.value.trim() || undefined };
+    const mine = (test = { clients: [] });
+    // one client cannot publish and play the same stream
+    const connect = (more) => {
+      const client = new WebRTCClient({ websocketURL: server.value.trim(), ...more });
+      mine.clients.push(client);
+      return client;
+    };
+    // a session that ends or reconnects spoils the numbers
+    const watch = (session, ...events) => {
+      for (const event of events) session.on(event, () => mine === test && end("The connection was lost before the test was over"));
+    };
+    stage.setPlaceholder("Connecting…");
+    paint();
+    try {
+      log.add("publish()", id);
+      const sent = (window.publishSession = connect({ mediaManager: media }).publish(id, options));
+      watch(sent, "publish_finished", "reconnection_attempt_for_publisher");
+      for (const view of [pill, rail, log, upload]) view.session = sent;
+      await sent.ready();
+      log.add("play()", id);
+      const received = (window.playSession = connect().play(id, { ...options, remoteVideo: stage.video }));
+      watch(received, "play_finished", "reconnection_attempt_for_player");
+      for (const view of [pill, rail, download]) view.session = received;
+      await received.ready();
+      measure();
+    } catch (e) {
+      if (mine === test) {
+        log.add("ready() rejected", codeOf(e));
+        end(explain(codeOf(e), "The test could not start"));
+      } else if (!test) {
+        media.dispose(); // stopped during the permission prompt: the camera opened after all
+      }
+    }
+  }
+
+  // the stats elements take one sample a second
+  for (const stats of [upload, download]) stats.addEventListener("sample", (e) => test?.[stats.id]?.push(e.detail.stats));
+
+  function measure() {
+    stage.setPlaceholder(null);
+    Object.assign(test, { upload: [], download: [] });
+    const [bar, text] = progress.children;
+    const started = performance.now();
+    const tick = () => {
+      const passed = (performance.now() - started) / 1000;
+      if (passed >= SECONDS) return finish();
+      bar.value = passed / SECONDS;
+      text.textContent = `${Math.ceil(SECONDS - passed)} s left`;
+    };
+    test.timer = setInterval(tick, 250);
+    tick();
+    paint();
+  }
+
+  // closing a client ends its session; then release the camera and microphone. The stage says why
+  function end(text, label = "Retry") {
+    const { clients, timer } = test;
+    test = null;
+    clearInterval(timer);
+    clients.forEach((client) => client.close());
+    media.dispose();
+    stage.video.srcObject = null;
+    stage.setPlaceholder(text, { label, run: start });
+    paint();
+  }
+  go.onclick = () => (test ? end("You stopped the test", "Start again") : start());
+
+  // ---- the result
+  function finish() {
+    const [up, down] = [upload, download].map(({ id }) => summarize(test[id], id));
+    const { width, height } = media.getLocalStream()?.getVideoTracks()[0]?.getSettings() ?? {};
+    const camera = `${width} × ${height}`;
+    if (width && up.resolution && up.resolution !== camera) up.resolution += ` (camera ${camera})`;
+    end("The test is done, the result is below", "Test again");
+
+    const { good, text } = verdict(up, down);
+    const sign = (passed, label) => (passed === undefined ? "" : `<span class="${passed ? "pass" : "fail"}">${mark(passed ? "check" : "cross", label)}</span>`);
+    const cell = (row, value) =>
+      `<td>${value === undefined ? "–" : row.text(value)}${sign(judge(row, value), `${judge(row, value) ? "Good" : "Not good"}: should be ${row.limit}`)}</td>`;
+    result.hidden = false;
+    result.querySelector("p").innerHTML = `${sign(good, good ? "Passed" : "Failed")}<span>${text}</span>`;
+    result.querySelector("tbody").innerHTML = rows
+      .map((row) => `<tr><th scope="row">${row.name}</th>${cell(row, up[row.key])}${cell(row, down[row.key])}</tr>`)
+      .join("");
+  }
+
+  server.value = websocketURL;
+  stage.setPlaceholder("See if your connection is good enough for live video", { label: "Start test", run: start, icon: "play" });
+  paint();
+</script>
+</body>
+</html>

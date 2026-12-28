@@ -51,6 +51,18 @@
           <input id="volume" class="range" type="range" min="0" max="1" step="0.05" value="1"></div>
         <div class="field" id="speaker-field" hidden><label for="speaker">Speaker</label>
           <div class="input"><select id="speaker"></select><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></div></div>
+        <details class="advanced" id="obs"><summary>Publish from OBS</summary>
+          <div class="group">
+            <div class="field"><label for="rtmp">RTMP</label>
+              <div class="input"><input id="rtmp" class="mono" readonly>
+                <button class="mini" id="copy-rtmp" type="button" aria-label="Copy RTMP address" title="Copy"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg></button></div></div>
+            <div class="field"><label for="srt">SRT</label>
+              <div class="input"><input id="srt" class="mono" readonly>
+                <button class="mini" id="copy-srt" type="button" aria-label="Copy SRT address" title="Copy"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg></button></div></div>
+            <p class="hint">Paste an address into OBS or any encoder, start streaming, then press Play.</p>
+            <a class="btn" id="hls" target="_blank" rel="noopener">Watch as HLS</a>
+          </div>
+        </details>
       </div>
       <div class="pane" data-tab="Stats"><ams-stats viewer></ams-stats></div>
       <div class="pane" data-tab="Chat"><ams-chat></ams-chat></div>
@@ -64,9 +76,10 @@
 
 <script type="module">
   import { WebRTCClient } from "./sdk/index.js";
-  import { websocketURL, explain, codeOf, logFailures } from "./common.js";
+  import { websocketURL, appURL, hlsLink, newStreamId, explain, codeOf, logFailures } from "./common.js";
   import { onStateChange, isWaiting } from "./ui/session-element.js";
   import { fill } from "./ui/ams-devices.js";
+  import { copy } from "./ui/copy.js";
   import "./ui/ams-topbar.js";
   import "./ui/ams-stage.js";
   import "./ui/ams-state-pill.js";
@@ -158,12 +171,28 @@
   sid.oninput = () => {
     failure = null;
     paint();
+    showAddresses();
   };
 
-  // opened with ?id= (the publish page's watch link): play at once
+  // ---- publish from OBS: the server's RTMP and SRT ingest addresses, and its own HLS player
+  const [rtmp, srt, hls, obs] = ["#rtmp", "#srt", "#hls", "#obs"].map($);
+  const app = appURL.pathname.split("/")[1];
+  function showAddresses() {
+    const id = sid.value.trim();
+    rtmp.value = id && `rtmp://${appURL.hostname}/${app}/${id}`;
+    srt.value = id && `srt://${appURL.hostname}:4200?streamid=${app}/${id}`;
+    hls.href = hlsLink(id);
+    hls.hidden = !id;
+  }
+  $("#copy-rtmp").onclick = (e) => copy(e.currentTarget, rtmp.value);
+  $("#copy-srt").onclick = (e) => copy(e.currentTarget, srt.value);
+
+  // opened with ?id= (the publish page's watch link): play at once; with #obs: the box open, on a fresh ID
   const linked = new URLSearchParams(location.search).get("id");
-  sid.value = linked ?? "stream1";
+  obs.open = location.hash === "#obs";
+  sid.value = linked ?? (obs.open ? newStreamId() : "stream1");
   paint();
+  showAddresses();
   if (linked) play();
 </script>
 </body>

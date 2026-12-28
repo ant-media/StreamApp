@@ -378,6 +378,19 @@ ams-tiles ams-stage { aspect-ratio: auto; border: 0; box-shadow: none; }
 .people .mark { color: var(--faint); }
 .pin[aria-pressed="true"] { color: var(--brand); background: var(--brand-soft); }
 
+/* ---- connection test page ---- */
+.rail progress { flex: 1; min-width: 0; height: 8px; accent-color: var(--brand); }
+.rail progress + span { font-variant-numeric: tabular-nums; }
+.result { margin-top: 16px; padding: 18px; border-radius: 14px; background: var(--surface); border: 1px solid var(--border); }
+.result p { display: flex; align-items: center; gap: 8px; margin: 0 0 12px; font-size: 17px; font-weight: 600; }
+.result table { width: 100%; border-collapse: collapse; font-size: 14px; font-variant-numeric: tabular-nums; }
+.result th, .result td { padding: 8px 8px 8px 0; border-top: 1px solid var(--border); text-align: left; font-weight: 500; }
+.result th { color: var(--muted); }
+.result td .mark { margin-left: 6px; vertical-align: -3px; }
+.pass { color: var(--ok); }
+.fail { color: var(--brand); }
+.pane h2 { margin: 0; font-size: 14px; font-weight: 600; }
+
 @keyframes spin { to { transform: rotate(360deg); } }
 @media (max-width: 1020px) { .studio { grid-template-columns: minmax(0, 1fr); } }
 /* phone: a taller stage leaves room for the overlays above the controls */

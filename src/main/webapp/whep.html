@@ -130,14 +130,36 @@
                         const protocol = location.protocol;
                         const baseURL = protocol + "//" + location.hostname + ":" + location.port + "/" + appName + "whep/" + streamId;
 
-                        // Send the offer to the server in a single POST request
-                        const response = await fetch(baseURL, {
-                            method: 'POST',
-                            headers: {
-                                'Content-Type': 'application/sdp'
-                            },
-                            body: pc.localDescription.sdp
-                        });
+                        // Send the offer to the server, retry on 409 while the stream is starting
+                        let response;
+                        for (let attempt = 1; ; attempt++) {
+                            response = await fetch(baseURL, {
+                                method: 'POST',
+                                headers: {
+                                    'Content-Type': 'application/sdp'
+                                },
+                                body: pc.localDescription.sdp
+                            });
+                            if (response.status !== 409 || attempt >= 10) {
+                                break;
+                            }
+                            // lets stop button close pc while waiting
+                            whepSession = { pc, streamId };
+                            let retryAfter = parseInt(response.headers.get('Retry-After'), 10);
+                            if (!(retryAfter > 0)) {
+                                retryAfter = 3;
+                            }
+                            console.log("Stream is not live yet, retrying in " + retryAfter + "s, attempt: " + attempt);
+                            $('video').notify("Stream is starting, retrying in " + retryAfter + "s", {
+                                autoHideDelay: retryAfter * 1000,
+                                className: 'info',
+                                position: 'bottom center'
+                            });
+                            await new Promise(resolve => setTimeout(resolve, retryAfter * 1000));
+                            if (pc.signalingState === 'closed') {
+                                return;
+                            }
+                        }
                         
                         if (!response.ok) { 
                             // If error, reset button states
@@ -206,10 +228,12 @@
                     const protocol = location.protocol;
                     const baseURL = protocol + "//" + location.hostname + ":" + location.port + "/" + appName + "whep/" + whepSession.streamId + "/" + whepSession.eTag;
 
-                    // Send DELETE request to terminate the session
-                    await fetch(baseURL, {
-                        method: 'DELETE'
-                    });
+                    // Send DELETE request to terminate the session, no session yet while retrying
+                    if (whepSession.eTag) {
+                        await fetch(baseURL, {
+                            method: 'DELETE'
+                        });
+                    }
                     
                     // Close the peer connection
                     whepSession.pc.close();

@@ -50,6 +50,7 @@
             <button class="mini" id="copy-watch" type="button" aria-label="Copy watch link" title="Copy"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg></button>
             <a class="mini" id="open-watch" target="_blank" rel="noopener" aria-label="Open watch link in a new tab" title="Open in a new tab"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6M20 4l-9 9"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg></a></div>
           <p class="hint">Open it in another tab or send it to a viewer.</p></div>
+        <a class="btn" id="hls" target="_blank" rel="noopener">Watch as HLS</a>
         <details class="advanced"><summary>Advanced</summary>
           <div class="group">
             <div class="field"><label for="bitrate">Video bitrate cap <span>(kbps, empty for none)</span></label>
@@ -74,8 +75,8 @@
 </main>
 
 <script type="module">
-  import { WebRTCClient, generateRandomString } from "./sdk/index.js";
-  import { websocketURL, streamLink, explain, logFailures, cameraPreview } from "./common.js";
+  import { WebRTCClient } from "./sdk/index.js";
+  import { websocketURL, streamLink, hlsLink, newStreamId, explain, logFailures, cameraPreview } from "./common.js";
   import { onStateChange } from "./ui/session-element.js";
   import { copy } from "./ui/copy.js";
   import "./ui/ams-topbar.js";
@@ -114,18 +115,19 @@
   stats.addEventListener("sample", (e) => showFormat(e.detail));
 
   // ---- stream id and watch link
-  const newId = () => `stream_${generateRandomString(6)}`;
   function showId() {
     const id = sid.value.trim();
     tag.textContent = id;
     tag.hidden = !id;
     watch.value = new URL(streamLink("play.html", id), location.href).href;
     $("#open-watch").href = watch.value;
+    $("#hls").href = hlsLink(id);
+    $("#hls").hidden = !id;
     paint();
   }
   sid.oninput = showId;
   $("#regen").onclick = () => {
-    sid.value = newId();
+    sid.value = newStreamId();
     showId();
   };
   $("#copy-watch").onclick = (e) => copy(e.currentTarget, watch.value);
@@ -182,7 +184,7 @@
   }
   bitrate.onchange = degradation.onchange = applyAdvanced;
 
-  sid.value = new URLSearchParams(location.search).get("id") || newId();
+  sid.value = new URLSearchParams(location.search).get("id") || newStreamId();
   showId();
   preview();
 </script>

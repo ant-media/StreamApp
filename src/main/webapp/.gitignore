@@ -4,8 +4,10 @@
 /samples/play.html
 /samples/conference.html
 /samples/data-channel.html
+/samples/test.html
 /samples/common.js
 /samples/samples.js
+/samples/connection-result.js
 /samples/img/
 /samples/ui/
 /samples/sdk/

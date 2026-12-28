@@ -50,7 +50,7 @@ const modes = {
 /**
  * Charts of a session, sampled once a second from getStats() while it is live: what is sent, or
  * with the `viewer` attribute what is received. Each sample is also dispatched as a `sample`
- * event: `{ width, height, frameRate }` of the video.
+ * event: `{ width, height, frameRate }` of the video, and `stats`, the PeerStats itself.
  */
 class AmsStats extends SessionElement {
   #mode;
@@ -94,7 +94,7 @@ class AmsStats extends SessionElement {
     const prev = this.#prev ?? s;
     this.#prev = s;
     const values = this.#mode.values(s, prev, (s.currentTimestamp - prev.currentTimestamp) / 1000);
-    this.dispatchEvent(new CustomEvent("sample", { detail: { width: s.frameWidth, height: s.frameHeight, frameRate: values.fps } }));
+    this.dispatchEvent(new CustomEvent("sample", { detail: { width: s.frameWidth, height: s.frameHeight, frameRate: values.fps, stats: s } }));
     for (const stat of this.querySelectorAll(".stat")) this.#draw(stat, values[stat.dataset.key]);
   }
 

@@ -1,4 +1,4 @@
-import { getWebSocketURL } from "./sdk/index.js";
+import { getWebSocketURL, generateRandomString } from "./sdk/index.js";
 
 // Server for all example pages: ?websocketURL=... wins. Otherwise pages served from the repo
 // (npm run examples, under /examples/) use a local Ant Media Server, and pages deployed into
@@ -8,6 +8,12 @@ export const websocketURL =
   (location.pathname.startsWith("/examples/")
     ? "ws://localhost:5080/LiveApp/websocket"
     : getWebSocketURL(location));
+
+/** The server app's http(s) base, e.g. https://host/WebRTCAppEE/ for wss://host/WebRTCAppEE/websocket. */
+export const appURL = new URL(".", websocketURL.replace(/^ws/, "http"));
+
+/** A fresh stream ID. */
+export const newStreamId = () => `stream_${generateRandomString(6)}`;
 
 /**
  * True for a finished event the session outlives: its source stopped and recovery waits for it.
@@ -21,6 +27,9 @@ export function sourceStopped(session, say) {
 
 /** Link to an example page for a stream, on the same server. */
 export const streamLink = (page, id) => page + "?" + new URLSearchParams({ id, websocketURL });
+
+/** The server's own HLS player for a stream. */
+export const hlsLink = (id) => new URL("play.html?" + new URLSearchParams({ id, playOrder: "hls" }), appURL).href;
 
 // plain words for the codes the camera, a start or an action fail with
 const problems = {
