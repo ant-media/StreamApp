@@ -75,7 +75,7 @@
 
 <script type="module">
   import { WebRTCClient, generateRandomString } from "./sdk/index.js";
-  import { websocketURL, streamLink, explain, logFailures, cameraPreview } from "./common.js";
+  import { query, access, websocketURL, streamLink, explain, logFailures, cameraPreview } from "./common.js";
   import { onStateChange } from "./ui/session-element.js";
   import { copy } from "./ui/copy.js";
   import "./ui/ams-topbar.js";
@@ -96,6 +96,7 @@
     "ams-stage", "ams-tabs", "ams-event-log", "ams-stats", "#go", "#sid", "#token", "#watch", "#bitrate", "#degradation", "#format", "#sid-tag",
   ].map($);
 
+  token.value = access.token ?? "";
   const client = new WebRTCClient({ websocketURL, localVideo: stage.video });
   window.adaptor = client;
   for (const control of document.querySelectorAll("ams-mic-button, ams-camera-button, ams-screen-button, ams-devices")) {
@@ -148,7 +149,7 @@
   async function goLive() {
     const id = sid.value.trim();
     log.add("publish()", id);
-    session = window.session = client.publish(id, { token: token.value.trim() || undefined });
+    session = window.session = client.publish(id, { ...access, token: token.value.trim() || undefined });
     stopPainting();
     stopPainting = onStateChange(session, paint);
     views.forEach((view) => (view.session = session));
@@ -182,7 +183,7 @@
   }
   bitrate.onchange = degradation.onchange = applyAdvanced;
 
-  sid.value = new URLSearchParams(location.search).get("id") || newId();
+  sid.value = query.get("id") || newId();
   showId();
   preview();
 </script>

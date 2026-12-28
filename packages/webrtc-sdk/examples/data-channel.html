@@ -69,7 +69,7 @@
 
 <script type="module">
   import { WebRTCClient, generateRandomString } from "./sdk/index.js";
-  import { websocketURL, streamLink, explain, logFailures } from "./common.js";
+  import { query, access, websocketURL, streamLink, explain, logFailures } from "./common.js";
   import { onStateChange, isWaiting } from "./ui/session-element.js";
   import { copy } from "./ui/copy.js";
   import "./ui/ams-topbar.js";
@@ -129,7 +129,7 @@
     failure = null;
     retry.onclick = () => start(create);
     log.add(create ? "publish()" : "play()", id);
-    session = window.session = create ? client.publish(id, { dataOnly: true }) : client.play(id);
+    session = window.session = create ? client.publish(id, { ...access, dataOnly: true }) : client.play(id, access);
     stopPainting();
     stopPainting = onStateChange(session, paint);
     views.forEach((view) => (view.session = session));
@@ -147,7 +147,7 @@
   join.onclick = () => start(false);
 
   // opened with ?id= (the channel link): join at once
-  const linked = new URLSearchParams(location.search).get("id");
+  const linked = query.get("id");
   sid.value = linked ?? `channel_${generateRandomString(6)}`;
   showId();
   if (linked) start(false);

@@ -9,7 +9,7 @@ class AmsTopbar extends HTMLElement {
     const gallery = /\/(index\.html)?$/.test(location.pathname) ? ' aria-current="page"' : "";
     this.innerHTML = `
       <header class="bar">
-        <a class="brand" href="index.html"><img src="img/logo-badge.png" alt="">Ant Media <small>WebRTC SDK</small></a>
+        <a class="brand" href="sdk.html"><img src="img/logo-badge.png" alt="">Ant Media <small>WebRTC SDK</small></a>
         <nav class="nav"><a href="index.html"${gallery}>Samples</a><a href="https://antmedia.io">antmedia.io</a></nav>
         <span class="grow"></span>
         <span class="server" title="The server these samples talk to"><i class="dot"></i><span class="mono"></span></span>

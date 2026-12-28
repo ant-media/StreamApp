@@ -74,7 +74,7 @@
 
 <script type="module">
   import { WebRTCClient, generateRandomString } from "./sdk/index.js";
-  import { websocketURL, streamLink, explain, codeOf, logFailures, cameraPreview } from "./common.js";
+  import { query, access, websocketURL, streamLink, explain, codeOf, logFailures, cameraPreview } from "./common.js";
   import { copy } from "./ui/copy.js";
   import "./ui/ams-topbar.js";
   import "./ui/ams-tiles.js";
@@ -94,17 +94,25 @@
     "ams-tiles", "ams-people", "ams-chat", "ams-event-log", "#go", "#rid", "#name", "#invite", "#per-page", "#rid-tag",
   ].map($);
 
+  const playOnly = query.get("playOnly") === "true";
+  const dataOnly = query.get("dcOnly") === "true";
+  const useCamera = !playOnly && !dataOnly;
+  if (!useCamera) {
+    for (const control of document.querySelectorAll(".dock > :not(#go), [aria-controls=pane-devices]")) control.hidden = true;
+    tiles.own.hidden = true;
+  }
+
   // your own tile is the camera preview
   const client = new WebRTCClient({ websocketURL, localVideo: tiles.own.video });
   window.adaptor = client;
   for (const control of document.querySelectorAll("ams-mic-button, ams-camera-button, ams-screen-button, ams-devices")) {
-    control.client = client;
+    if (useCamera) control.client = client;
   }
   const logFailure = logFailures(client, log);
   const { preview, showPicture } = cameraPreview(client, tiles.own);
 
   // one publish id per page load
-  const myId = generateRandomString(12);
+  const myId = playOnly ? "" : query.get("streamId") || generateRandomString(12);
   tiles.myId = myId;
 
   // ---- room name, invite link, videos per page
@@ -204,10 +212,11 @@
   const offs = [];
 
   function paint() {
-    go.textContent = me ? "Leave" : "Join";
-    go.classList.toggle("end", !!me);
-    go.disabled = !me && !(rid.value.trim() && nick.value.trim());
-    rid.disabled = nick.disabled = !!me;
+    const joined = !!(me || room);
+    go.textContent = joined ? "Leave" : "Join";
+    go.classList.toggle("end", joined);
+    go.disabled = !joined && !(rid.value.trim() && nick.value.trim());
+    rid.disabled = nick.disabled = joined;
   }
 
   // a session the server ended, not one whose source stopped: leave
@@ -216,19 +225,27 @@
   async function join() {
     const roomId = rid.value.trim();
     const name = nick.value.trim();
-    heard = mine();
-    log.add("publish()", roomId);
-    me = window.publishSession = client.publish(myId, { roomId, streamName: name, metaData: metaData(heard) });
-    offs.push(me.on("publish_started", () => announce(true)), whenEnded(me, "publish_finished"));
-    views.forEach((view) => (view.session = me));
-    chat.author = { session: me, name };
-    if (!client.media.getLocalStream()) tiles.own.setPlaceholder("Opening your camera…");
-    paint();
     try {
-      await me.ready();
-      showPicture(); // the publish opened the camera itself if the preview had not
+      if (!playOnly) {
+        heard = mine();
+        log.add("publish()", roomId);
+        me = window.publishSession = client.publish(myId, {
+          ...access, roomId, streamName: name, dataOnly, metaData: metaData(heard),
+        });
+        offs.push(me.on("publish_started", () => announce(true)), whenEnded(me, "publish_finished"));
+        views.forEach((view) => (view.session = me));
+        chat.author = { session: me, name };
+        if (useCamera && !client.media.getLocalStream()) tiles.own.setPlaceholder("Opening your camera…");
+        paint();
+        await me.ready();
+        if (useCamera) showPicture();
+      }
       log.add("play()", roomId);
-      room = window.playSession = client.play(roomId, { roomId, userPublishId: myId });
+      room = window.playSession = client.play(roomId, {
+        ...access, roomId, userPublishId: myId, subscriberName: query.get("subscriberName") ?? "",
+      });
+      if (playOnly) views.forEach((view) => (view.session = room));
+      paint();
       offs.push(room.on("play_started", refresh), room.on("track_list_updated", refresh), room.on("data_received", hear), whenEnded(room, "play_finished"));
       for (const view of [tiles, people, chat]) view.session = room;
       await room.ready();
@@ -241,7 +258,7 @@
 
   // stop both, then release the camera and microphone; your tile says why
   async function leave(text = "You left the room", action = { label: "Open camera", run: preview }) {
-    if (!me) return;
+    if (!me && !room) return;
     const sessions = [me, room].filter(Boolean);
     me = room = null;
     offs.splice(0).forEach((off) => off());
@@ -251,18 +268,18 @@
     show();
     paint();
     await Promise.all(sessions.map((session) => session.stop()));
-    if (me) return; // joined again meanwhile: that publish has the camera
+    if (me || room) return; // joined again meanwhile: that publish has the camera
     client.media.dispose();
     tiles.own.setPlaceholder(text, action);
   }
-  go.onclick = () => (me ? leave() : join());
+  go.onclick = () => (me || room ? leave() : join());
 
   // ?id= (the invite link) fills the room name; joining is yours to do
-  rid.value = new URLSearchParams(location.search).get("id") || "room1";
-  nick.value = `Guest ${Math.floor(100 + Math.random() * 900)}`;
+  rid.value = query.get("id") || "room1";
+  nick.value = query.get("streamName") || `Guest ${Math.floor(100 + Math.random() * 900)}`;
   tiles.perPage = Number(perPage.value);
   showRoom();
-  preview();
+  if (useCamera) preview();
 </script>
 </body>
 </html>

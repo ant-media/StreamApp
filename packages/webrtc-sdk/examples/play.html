@@ -64,7 +64,7 @@
 
 <script type="module">
   import { WebRTCClient } from "./sdk/index.js";
-  import { websocketURL, explain, codeOf, logFailures } from "./common.js";
+  import { query, access, websocketURL, explain, codeOf, logFailures } from "./common.js";
   import { onStateChange, isWaiting } from "./ui/session-element.js";
   import { fill } from "./ui/ams-devices.js";
   import "./ui/ams-topbar.js";
@@ -87,6 +87,7 @@
   const video = stage.video;
 
   // no localVideo and no publish: this page never opens the camera or microphone
+  token.value = access.token ?? "";
   const client = new WebRTCClient({ websocketURL });
   window.adaptor = client;
   $("ams-sound-button").video = video;
@@ -140,7 +141,7 @@
     const id = sid.value.trim();
     failure = null;
     log.add("play()", id);
-    session = window.session = client.play(id, { token: token.value.trim() || undefined, remoteVideo: video });
+    session = window.session = client.play(id, { ...access, token: token.value.trim() || undefined, metaData: query.get("metaData") ?? undefined, remoteVideo: video });
     stopPainting();
     stopPainting = onStateChange(session, paint);
     views.forEach((view) => (view.session = session));
@@ -161,7 +162,7 @@
   };
 
   // opened with ?id= (the publish page's watch link): play at once
-  const linked = new URLSearchParams(location.search).get("id");
+  const linked = query.get("id");
   sid.value = linked ?? "stream1";
   paint();
   if (linked) play();

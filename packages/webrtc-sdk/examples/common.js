@@ -1,10 +1,19 @@
 import { getWebSocketURL } from "./sdk/index.js";
 
+export const query = new URLSearchParams(location.search);
+// Only pass supported SDK options. Invite and watch links never copy credentials.
+export const access = {
+  token: query.get("token") || undefined,
+  subscriberId: query.get("subscriberId") || undefined,
+  subscriberCode: query.get("subscriberCode") || undefined,
+  role: query.get("role") || undefined,
+};
+
 // Server for all example pages: ?websocketURL=... wins. Otherwise pages served from the repo
 // (npm run examples, under /examples/) use a local Ant Media Server, and pages deployed into
 // a server app (/<app>/samples/, by redeploy.sh or the war) use that app.
 export const websocketURL =
-  new URLSearchParams(location.search).get("websocketURL") ||
+  query.get("websocketURL") ||
   (location.pathname.startsWith("/examples/")
     ? "ws://localhost:5080/LiveApp/websocket"
     : getWebSocketURL(location));
