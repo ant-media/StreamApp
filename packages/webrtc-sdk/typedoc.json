@@ -4,6 +4,7 @@
   "out": "docs",
   "excludeExternals": true,
   "excludePrivate": true,
+  "excludeInternal": true,
   "excludeProtected": false,
   "hideGenerator": true,
   "exclude": [

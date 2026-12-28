@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WebRTC SDK v2 · Getting started</title>
+<script src="ui/theme.js"></script>
+<link rel="stylesheet" href="ui/ui.css">
+<style>
+  .guide { max-width: 820px; }
+  .guide .hero { padding: 48px 0 12px; }
+  .guide pre { overflow: auto; padding: 20px; background: var(--surface-2); border-radius: 12px; line-height: 1.65; }
+  .guide h2 { margin-top: 32px; }
+  .guide p { line-height: 1.6; }
+</style>
+</head>
+<body>
+<ams-topbar></ams-topbar>
+<main class="wrap guide">
+  <section class="hero">
+    <span class="eyebrow">WebRTC SDK v2</span>
+    <h1>Publish and <em>play</em></h1>
+    <p>Open the publisher, allow camera and microphone access, then select Go live. Open the player in another tab to watch the same stream.</p>
+    <div class="cta">
+      <a class="btn primary" href="publish.html?id=demo" target="_blank" rel="noopener">Open publisher</a>
+      <a class="btn" href="play.html?id=demo" target="_blank" rel="noopener">Open player</a>
+      <a class="btn" href="index.html">All samples</a>
+    </div>
+  </section>
+  <h2>1. Connect to this application</h2>
+  <p>Use a module script next to this page. The samples include the SDK and derive the WebSocket address from the application URL. Camera access requires HTTPS or localhost.</p>
+  <pre><code>import { WebRTCClient } from "./sdk/index.js";
+import { websocketURL } from "./common.js";
+
+const client = new WebRTCClient({ websocketURL });</code></pre>
+  <h2>2. Publish from the camera</h2>
+  <p>Start publishing from a button click. The session becomes live when the server confirms the stream.</p>
+  <pre><code>const publisher = client.publish("demo");
+await publisher.ready();</code></pre>
+  <h2>3. Play in a separate tab</h2>
+  <p>Connect a second client as in step 1. Add a video element with autoplay, muted and playsinline attributes, then attach the stream.</p>
+  <pre><code>const player = client.play("demo", {
+  remoteVideo: document.querySelector("video")
+});
+await player.ready();</code></pre>
+  <h2>4. End the session</h2>
+  <p>Call <code>await player.stop()</code> or <code>await publisher.stop()</code> in the corresponding tab. Call <code>client.close()</code> when you finish using the client.</p>
+</main>
+<script type="module" src="ui/ams-topbar.js"></script>
+</body>
+</html>

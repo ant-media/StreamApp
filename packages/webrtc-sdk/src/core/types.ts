@@ -1,28 +1,11 @@
-/**
- * The role of the client in a session.
- * - `publisher`: sends local media to Ant Media Server
- * - `viewer`: receives remote media from Ant Media Server
- */
-export type Role = "publisher" | "viewer";
-
-/**
- * Common configuration shared across client implementations.
- */
-export interface BaseClientOptions {
-  /** WebSocket signaling URL (e.g. wss://host:5443/App/websocket) */
-  websocketURL?: string;
-  /** HTTP REST endpoint of Ant Media (used as fallback by signaling layer) */
-  httpEndpointUrl?: string;
-  /** If true, initializes in play-only mode and skips getUserMedia */
-  isPlayMode?: boolean;
-  /** If true, creates data-only sessions without capturing audio/video locally */
-  onlyDataChannel?: boolean;
+/** Options of a {@link WebRTCClient}; what describes one stream goes to publish() or play(). */
+export interface WebRTCClientOptions {
+  /** WebSocket signaling URL (e.g. wss://host:5443/App/websocket); required */
+  websocketURL: string;
   /** Default media constraints used for getUserMedia */
   mediaConstraints?: MediaStreamConstraints;
   /** Local preview element for publisher (srcObject will be assigned) */
   localVideo?: HTMLVideoElement | null;
-  /** Remote element to render incoming media (viewer side) */
-  remoteVideo?: HTMLVideoElement | null;
   /** Optional preconfigured MediaManager instance for advanced integrations */
   mediaManager?: import("./media-manager.js").MediaManager;
   /** Enable verbose logging */
@@ -38,79 +21,40 @@ export interface BaseClientOptions {
   };
   /** If true, sanitize string data-channel messages by escaping HTML brackets */
   sanitizeDataChannelStrings?: boolean;
+  /** Configuration for every peer connection; its iceServers are not replaced by the server's */
+  peerConnectionConfig?: RTCConfiguration;
 }
 
-/**
- * Options to configure {@link WebRTCClient}.
- */
-export interface WebRTCClientOptions extends BaseClientOptions {}
-
-export interface StreamingClientOptions extends BaseClientOptions {}
-
-export interface ConferenceClientOptions extends BaseClientOptions {}
-
-export interface ConferencePublishOptions {
-  streamId: string;
-  roomId: string;
+/** Options of {@link WebRTCClient.publish}. */
+export interface PublishOptions {
   token?: string;
-  subscriberId?: string;
-  subscriberCode?: string;
+  /** Room (main track) to publish into as a subtrack; sent as `mainTrack` */
+  roomId?: string;
   streamName?: string;
   metaData?: unknown;
   role?: string;
+  subscriberId?: string;
+  subscriberCode?: string;
+  /** Publish a data channel only: no camera or microphone is used */
+  dataOnly?: boolean;
 }
 
-export interface ConferencePlayOptions {
-  streamId: string;
-  roomId?: string;
+/** Options of {@link WebRTCClient.play}. */
+export interface PlayOptions {
   token?: string;
+  /** Room to play; sent as `room` */
+  roomId?: string;
   enableTracks?: string[];
+  disableTracksByDefault?: boolean;
   subscriberId?: string;
   subscriberCode?: string;
   subscriberName?: string;
+  /** Sent as `viewerInfo` */
   metaData?: unknown;
   role?: string;
   userPublishId?: string;
-  disableTracksByDefault?: boolean;
-}
-
-/**
- * Options for the one-liner {@link WebRTCClient.join} flow.
- */
-export interface JoinOptions {
-  /** Whether to publish or view a stream */
-  role: Role;
-  /** Unique stream identifier */
-  streamId: string;
-  /** Optional JWT/token for secured streams */
-  token?: string;
-  /** Optional subscriber identification fields */
-  subscriberId?: string;
-  subscriberCode?: string;
-  /** Optional metadata fields propagated to server */
-  streamName?: string;
-  mainTrack?: string;
-  metaData?: unknown;
-  roomId?: string;
-  /** Track configuration helpers */
-  enableTracks?: string[];
-  disableTracksByDefault?: boolean;
-  /** Timeout for join to resolve before rejecting */
-  timeoutMs?: number;
-}
-
-/**
- * Result returned by {@link WebRTCClient.join} when connection is established.
- */
-export interface JoinResult {
-  /** Stream identifier */
-  streamId: string;
-  /**
-   * ICE state or first-track state observed that marks the session ready.
-   * - `connected` | `completed`: ICE connected
-   * - `track_added`: first remote or local track became active
-   */
-  state: "connected" | "completed" | "track_added";
+  /** Element that renders this stream (srcObject will be assigned) */
+  remoteVideo?: HTMLVideoElement | null;
 }
 
 /**
@@ -133,23 +77,4 @@ export interface RoomJoinOptions {
   metaData?: unknown;
   streamName?: string;
   mode?: "mcu" | "amcu" | "multitrack";
-  timeoutMs?: number;
-}
-
-export interface UpdateVideoTrackAssignmentsOptions {
-  streamId: string;
-  offset: number;
-  size: number;
-}
-
-export interface PlaySelectiveOptions {
-  streamId: string;
-  token?: string;
-  roomId?: string;
-  enableTracks?: string[];
-  subscriberId?: string;
-  subscriberCode?: string;
-  metaData?: unknown;
-  role?: string;
-  disableTracksByDefault?: boolean;
 }
