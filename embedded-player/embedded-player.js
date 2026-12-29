@@ -1,6 +1,17 @@
 import { WebPlayer } from "@antmedia/web_player";
+import { configureHlsToken } from "../src/main/js/hls-token.js";
 
-var webPlayer = new WebPlayer(window, document.getElementById("video_container"), document.getElementById("video_info"));
+class EmbeddedPlayer extends WebPlayer {
+    playWithHlsJs(streamUrl) {
+        super.playWithHlsJs(streamUrl);
+        // Web Player starts the playlist request with its token. Configure subsequent loaders.
+        if (this.hlsPlayer) {
+            configureHlsToken(this.hlsPlayer.config, streamUrl);
+        }
+    }
+}
+
+var webPlayer = new EmbeddedPlayer(window, document.getElementById("video_container"), document.getElementById("video_info"));
 
 webPlayer.initialize().then(() => {
     webPlayer.play();
